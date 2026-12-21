@@ -42,6 +42,58 @@ class SuiteSecurityTest(unittest.TestCase):
         sysfs.ROOT = self._old_root
         self._tmp.cleanup()
 
+    def _probe(self, response, rc=0, daemon=None):
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "busctl":
+                self.assertIn("--auto-start=no", cmd)
+                self.assertEqual(cmd[-1], "HostSecurityId")
+                if daemon is None:
+                    return None, "", "", "command not found: busctl"
+                return 0, json.dumps(daemon), "", None
+            self.assertEqual(cmd, ["fwupdmgr", "security", "--json", "--no-authenticate"])
+            return rc, json.dumps(response), "", None
+
+        with mock.patch.object(suite, "run_cmd", side_effect=fake_run):
+            return suite.run_suites(Machine(), names=["security"], redactor=privacy.Redactor([], [], [], []))
+
+    def test_fwupd_current_attributes_use_flags_and_ignore_events(self):
+        result = self._probe({
+            "SecurityAttributes": [
+                {"AppstreamId": "org.fwupd.hsi.Uefi.Db", "HsiResult": "not-found",
+                 "HsiResultSuccess": "valid", "Flags": ["success"], "Guid": "device-private"},
+                {"AppstreamId": "org.fwupd.hsi.Tpm.Version20", "HsiResult": "not-found"},
+                {"AppstreamId": "org.fwupd.hsi.Mtd.Locked", "HsiResult": "not-supported",
+                 "Flags": ["missing-data"]},
+                {"AppstreamId": "org.fwupd.hsi.Apple.BootChain", "HsiResult": "not-enabled",
+                 "Flags": ["runtime-issue"]},
+                {"HsiResult": "enabled", "Flags": ["unsuccessful"]},
+            ],
+            "SecurityEvents": [{"HsiResult": "enabled", "Flags": ["success"], "Name": "event-private"}],
+        }, daemon={"type": "s", "data": "HSI:INVALID:arch[aarch64] (v2.1.10)"})
+        ds = result["suites"]["security"]["details"]["device_security"]
+        self.assertEqual((ds["attr_count"], ds["passed_count"], ds["missing_count"]), (5, 1, 1))
+        self.assertTrue(ds["attributes"][0]["success"])
+        self.assertFalse(ds["attributes"][1]["success"])
+        self.assertEqual(ds["hsi"], "HSI:INVALID:arch[aarch64] (v2.1.10)")
+        self.assertNotIn("-private", json.dumps(ds))
+        cell = result["cells"]["device-security"]
+        self.assertEqual((cell["status"], cell["hv_state"]), ("warn", "partial"))
+        self.assertIn("no overall HSI rating", cell["summary"])
+
+    def test_fwupd_legacy_attrs_work_without_daemon(self):
+        doc = self._probe({"HostSecurityAttrs": [{"HsiResult": "locked", "Flags": ["success"]}]})
+        ds = doc["suites"]["security"]["details"]["device_security"]
+        self.assertEqual(ds["passed_count"], 1)
+        self.assertIsNone(ds["hsi"])
+
+    def test_invalid_or_failed_fwupd_responses_never_pass(self):
+        for attrs, rc in (([], 0), ({}, 0), ([None], 0), ([{}], 0),
+                          ([{"HsiResult": "enabled", "Flags": "success"}], 0),
+                          ([{"HsiResult": "enabled", "Flags": ["success"]}], 1)):
+            with self.subTest(attrs=attrs, rc=rc):
+                doc = self._probe({"HostSecurityId": "HSI:2", "SecurityAttributes": attrs}, rc=rc)
+                self.assertEqual(doc["cells"]["device-security"]["status"], "skip")
+
     def test_stub272_and_apple_aes_pass_unlocked_boot(self):
         m = Machine()
         red = privacy.Redactor([], [], [], [], uuids=True)
@@ -59,8 +111,8 @@ class SuiteSecurityTest(unittest.TestCase):
         os.makedirs(os.path.join(self.root, "sys/class/tpm/tpm0"))
         _write(self.root, "/sys/kernel/security/tpm0/binary_bios_measurements", b"\x00" * 128)
         fwupd_json = json.dumps({
-            "HostSecurityId": "HSI:2!",
-            "HostSecurityAttributes": [{"HsiResult": "enabled"}, {"HsiResult": "enabled"}],
+            "HostSecurityId": "HSI:2",
+            "HostSecurityAttributes": [{"HsiResult": "enabled", "Flags": ["success"]}],
         })
         m = Machine()
         red = privacy.Redactor([], [], [], [], uuids=True)

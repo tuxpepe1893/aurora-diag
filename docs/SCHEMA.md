@@ -415,3 +415,13 @@ redacted via `privacy.for_report()`, and reports `cells` keyed by
 `aurora-silicon/hardware-validation` feature IDs (`hv_state`: `working`, `partial`,
 `broken`, `untested`, `na`). Passing `-o DIR` writes `<board>-suite.json` and
 `<board>-suite.txt` (mode `0600`).
+
+In `suites.security.details.device_security`, `attributes` contains one row per
+current fwupd check with its `id`, `result`, `success` and `missing_data`.
+Events and device identifiers are omitted. `passed_count` counts the explicit
+fwupd success flag, since the same result can mean different things on
+different checks. Rows with missing data are counted separately, even if the
+flags conflict. The three counts `passed_count`, `failed_count` and
+`missing_count` add up to `attr_count`. An unavailable aggregate `hsi` is
+null or an explicit invalid rating from the daemon. Individual checks
+remain available on systems without a rating.

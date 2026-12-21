@@ -68,6 +68,48 @@ def _lockdown_mode():
     return m.group(1) if m else (raw.strip() or None)
 
 
+def _daemon_hsi(timeout):
+    """Current fwupdmgr JSON omits the overall rating GNOME reads separately."""
+    rc, out, _, err = suite.run_cmd([
+        "busctl", "--system", "--auto-start=no", "--json=short", "get-property",
+        "org.freedesktop.fwupd", "/", "org.freedesktop.fwupd", "HostSecurityId",
+    ], timeout=min(timeout, 1.0))
+    if err or rc:
+        return None
+    try:
+        prop = json.loads(out)
+    except ValueError:
+        return None
+    if isinstance(prop, dict) and prop.get("type") == "s":
+        return prop.get("data")
+    return None
+
+
+def _security_attributes(attrs):
+    """Keep the check IDs and verdicts, never device IDs, events or free text."""
+    if not isinstance(attrs, list):
+        return None
+    rows = []
+    for attr in attrs:
+        if not isinstance(attr, dict):
+            return None
+        flags = attr.get("Flags", [])
+        if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
+            return None
+        key = attr.get("AppstreamId") or attr.get("AppStreamId")
+        if not isinstance(key, str) or not re.fullmatch(r"org\.fwupd\.hsi\.[A-Za-z0-9_.-]{1,96}", key):
+            key = None
+        result = attr.get("HsiResult")
+        if not isinstance(result, str) or not re.fullmatch(r"[a-z0-9-]{1,48}", result):
+            return None
+        # Results are check-specific. For example, Uefi.Db "not-found" can
+        # be a success; for Tpm.Version20 the same result is not a success.
+        missing = "missing-data" in flags
+        rows.append({"id": key, "result": result, "missing_data": missing,
+                     "success": "success" in flags and not missing})
+    return rows
+
+
 def _device_security(timeout):
     for tool, args in (
         ("fwupdmgr", ["fwupdmgr", "security", "--json", "--no-authenticate"]),
@@ -89,20 +131,26 @@ def _device_security(timeout):
         if isinstance(parsed.get("Error"), dict):
             msg = parsed["Error"].get("Message") or "fwupd security error"
             return {"tool": tool, "error": str(msg)[:120]}
-        attrs = parsed.get("HostSecurityAttributes") or parsed.get("HostSecurityAttrs") or []
+        if rc != 0:
+            return {"tool": tool, "error": "security command failed (rc=%s)" % rc}
+        attrs = parsed.get("SecurityAttributes")
+        if attrs is None:
+            attrs = parsed.get("HostSecurityAttributes") or parsed.get("HostSecurityAttrs")
+        rows = _security_attributes(attrs)
+        if not rows:
+            return {"tool": tool, "error": "no usable security attributes reported"}
         hsi = parsed.get("HostSecurityId") or parsed.get("Hsi")
-        if not attrs and not hsi:
-            return {"tool": tool, "error": "no HSI attributes reported (rc=%s)" % rc}
-        passed = sum(
-            1 for a in attrs
-            if isinstance(a, dict)
-            and (a.get("HsiResult") == "enabled" or (a.get("Flags") and "success" in a.get("Flags")))
-        )
+        if not hsi and tool == "fwupdmgr":
+            hsi = _daemon_hsi(timeout)
+        if not isinstance(hsi, str) or not re.fullmatch(r"HSI:[A-Za-z0-9:._!+\-\[\]() ]{1,88}", hsi):
+            hsi = None
         return {
             "tool": tool,
             "hsi": hsi,
-            "attr_count": len(attrs),
-            "passed_count": passed,
+            "attr_count": len(rows),
+            "passed_count": sum(row["success"] for row in rows),
+            "missing_count": sum(row["missing_data"] for row in rows),
+            "attributes": rows,
         }
     return None
 
@@ -213,9 +261,15 @@ def run(machine, options):
         cells["device-security"] = suite.cell("skip", "untested", "%s unavailable" % ds["tool"], passive=True)
     else:
         details["device_security"] = ds
-        summary = "%s (%d/%d attrs)" % (ds.get("hsi") or "HSI", ds.get("passed_count", 0), ds.get("attr_count", 0))
-        checks.append(suite.row("security.device_security", "pass", summary, cell="device-security"))
-        cells["device-security"] = suite.cell("pass", "working", summary, passive=True)
+        hsi = ds["hsi"]
+        rating = hsi if hsi and not hsi.startswith("HSI:INVALID") else "no overall HSI rating reported"
+        ds["failed_count"] = ds["attr_count"] - ds["passed_count"] - ds["missing_count"]
+        summary = "fwupd reports %d/%d successful, %d unsuccessful, %d missing data (%s)" % (
+            ds["passed_count"], ds["attr_count"], ds["failed_count"], ds["missing_count"], rating)
+        complete = ds["passed_count"] == ds["attr_count"] and "!" not in (hsi or "")
+        level = "pass" if complete else "warn"
+        checks.append(suite.row("security.device_security", level, summary, cell="device-security"))
+        cells["device-security"] = suite.cell(level, "working" if complete else "partial", summary, passive=True)
 
     # 4. Boot attestation (TPM + measured event log)
     tpm, terr = timed(_tpm_attestation, timeout)
