@@ -10,6 +10,18 @@ from unittest import mock
 from aurora_diag import privacy, suite, sysfs
 from aurora_diag.machine import Machine
 
+BOOT = "/sys/firmware/aurora/boot_security/"
+FLAVOUR = "/sys/firmware/devicetree/base/chosen/aurora,boot-security/flavour"
+EFI = "/sys/firmware/efi/efivars/%s-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+EFI_ATTRS = b"\x06\x00\x00\x00"
+MEASUREMENTS = "".join(record + " " + "ab" * 32 + "\n" for record in (
+    "u-boot enforce efi-image verified",
+    "stage2 enforce kernel verified",
+    "stage2 enforce dtb verified",
+    "stage2 enforce payloads verified",
+    "stage1 enforce next-stage verified",
+))
+
 
 def _write(root, rel, content):
     path = os.path.join(root, rel.lstrip("/"))
@@ -29,7 +41,7 @@ class SuiteSecurityTest(unittest.TestCase):
         _write(self.root, "/sys/firmware/devicetree/base/chosen/aurora,os-fw-version", b"27.2\x00")
         _write(self.root, "/sys/firmware/devicetree/base/chosen/aurora,system-fw-version", b"27.2\x00")
         _write(self.root, "/sys/firmware/devicetree/base/chosen/aurora,aura-stage2-version", b"v1.0.0b21.1\x00")
-        _write(self.root, "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c", b"\x06\x00\x00\x00\x00")
+        _write(self.root, EFI % "SecureBoot", EFI_ATTRS + b"\x00")
         _write(self.root, "/sys/kernel/security/lockdown", "[none] integrity confidentiality\n")
         _write(
             self.root,
@@ -80,6 +92,18 @@ class SuiteSecurityTest(unittest.TestCase):
         self.assertEqual((cell["status"], cell["hv_state"]), ("warn", "partial"))
         self.assertIn("no overall HSI rating", cell["summary"])
 
+    def test_qspi_driver_guard_cannot_satisfy_missing_hardware_lock_data(self):
+        attrs = [{"AppstreamId": "org.fwupd.hsi.Mtd.Locked", "HsiResult": "not-supported",
+                  "Flags": ["missing-data"]}]
+        for guard, state in (("Y", True), ("N", False), ("unknown", None)):
+            with self.subTest(guard=guard):
+                _write(self.root, "/sys/module/spi_apple_qspi/parameters/read_only", guard)
+                doc = self._probe({"SecurityAttributes": attrs})
+                ds = doc["suites"]["security"]["details"]["device_security"]
+                self.assertIs(ds.get("qspi_read_only"), state)
+                self.assertEqual((ds["passed_count"], ds["missing_count"]), (0, 1))
+                self.assertEqual(doc["cells"]["device-security"]["status"], "warn")
+
     def test_fwupd_legacy_attrs_work_without_daemon(self):
         doc = self._probe({"HostSecurityAttrs": [{"HsiResult": "locked", "Flags": ["success"]}]})
         ds = doc["suites"]["security"]["details"]["device_security"]
@@ -99,15 +123,30 @@ class SuiteSecurityTest(unittest.TestCase):
         red = privacy.Redactor([], [], [], [], uuids=True)
         with mock.patch.object(suite, "run_cmd", return_value=(None, "", "", "command not found: fwupdmgr")):
             doc = suite.run_suites(m, names=["security"], redactor=red)
-        self.assertEqual(doc["result"], "pass")
+        self.assertEqual(doc["result"], "warn")
         self.assertEqual(doc["cells"]["stub-272"]["hv_state"], "working")
         self.assertEqual(doc["cells"]["crypto-aes"]["hv_state"], "working")
         self.assertEqual(doc["cells"]["secure-boot"]["hv_state"], "untested")
+        self.assertEqual(doc["cells"]["secure-boot"]["status"], "warn")
         self.assertEqual(doc["cells"]["boot-attestation"]["hv_state"], "untested")
 
-    def test_secure_boot_tpm_and_fwupd_all_pass(self):
-        _write(self.root, "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c", b"\x06\x00\x00\x00\x01")
+    def _efi_boot(self):
+        _write(self.root, EFI % "SecureBoot", EFI_ATTRS + b"\x01")
+        _write(self.root, EFI % "SetupMode", EFI_ATTRS + b"\x00")
         _write(self.root, "/sys/kernel/security/lockdown", "none [integrity] confidentiality\n")
+
+    def _enforced_boot(self):
+        self._efi_boot()
+        _write(self.root, BOOT + "state", "verified\n")
+        _write(self.root, BOOT + "advisory", "0\n")
+        _write(self.root, BOOT + "stage1_flavour", "secure\n")
+        _write(self.root, FLAVOUR, b"secure\x00")
+        _write(self.root, BOOT + "uefi_secure_boot", "enforcing\n")
+        _write(self.root, BOOT + "policy", "u-boot enforce, stage2 enforce, stage1 enforce\n")
+        _write(self.root, BOOT + "measurements", MEASUREMENTS)
+
+    def test_secure_boot_tpm_and_fwupd_passive_evidence(self):
+        self._enforced_boot()
         os.makedirs(os.path.join(self.root, "sys/class/tpm/tpm0"))
         _write(self.root, "/sys/kernel/security/tpm0/binary_bios_measurements", b"\x00" * 128)
         fwupd_json = json.dumps({
@@ -119,9 +158,81 @@ class SuiteSecurityTest(unittest.TestCase):
         with mock.patch.object(suite, "run_cmd", return_value=(0, fwupd_json, "", None)):
             doc = suite.run_suites(m, names=["security"], redactor=red)
         self.assertEqual(doc["result"], "pass")
-        self.assertEqual(doc["cells"]["secure-boot"]["hv_state"], "working")
+        self.assertEqual(doc["cells"]["secure-boot"]["status"], "pass")
+        self.assertEqual(doc["cells"]["secure-boot"]["hv_state"], "partial")
+        self.assertNotIn("ab" * 32, json.dumps(doc))
         self.assertEqual(doc["cells"]["device-security"]["hv_state"], "working")
         self.assertEqual(doc["cells"]["boot-attestation"]["status"], "pass")
+
+    def test_efi_and_lockdown_do_not_establish_the_aurora_chain(self):
+        self._efi_boot()
+        doc = self._probe({})
+        self.assertEqual(doc["cells"]["secure-boot"]["status"], "warn")
+        self.assertIn("chain unavailable", doc["cells"]["secure-boot"]["summary"])
+        self._enforced_boot()
+        _write(self.root, BOOT + "state", "partial\n")
+        _write(self.root, BOOT + "policy", "u-boot enforce, stage2 off, stage1 enforce\n")
+        _write(self.root, FLAVOUR, b"dev\x00")
+        measured = MEASUREMENTS.replace("stage2 enforce", "stage2 off").replace(
+            "kernel verified", "kernel measured").replace("dtb verified", "dtb measured")
+        _write(self.root, BOOT + "measurements", "".join(
+            line for line in measured.splitlines(keepends=True) if "payloads" not in line))
+        _write(self.root, "/dev/sep-attest", b"")
+        doc = self._probe({})
+        cell = doc["cells"]["secure-boot"]
+        self.assertEqual((cell["status"], cell["hv_state"]), ("warn", "partial"))
+        self.assertIn("stage2 off", cell["summary"])
+        chain = doc["suites"]["security"]["details"]["secure_boot"]["chain"]
+        self.assertEqual(chain["stage2_flavour"], "dev")
+        self.assertFalse(chain["measurements_verified"])
+        self.assertFalse(chain["reports_enforcement"])
+        self.assertIn("quote untested", doc["cells"]["boot-attestation"]["summary"])
+        self.assertEqual(doc["cells"]["boot-attestation"]["hv_state"], "untested")
+
+    def test_inconsistent_boot_evidence_cannot_pass(self):
+        for path, value in (
+            (EFI % "SetupMode", EFI_ATTRS + b"\x01"),
+            (EFI % "SetupMode", EFI_ATTRS),
+            (EFI % "SecureBoot", EFI_ATTRS + b"\x01\x00"),
+            ("/sys/kernel/security/lockdown", "[none] integrity confidentiality"),
+            ("/sys/kernel/security/lockdown", "[none] [integrity] confidentiality"),
+            (BOOT + "state", "partial"),
+            (BOOT + "advisory", "1"),
+            (BOOT + "stage1_flavour", "dev"),
+            (FLAVOUR, b"dev\x00"),
+            (BOOT + "uefi_secure_boot", "audit"),
+            (BOOT + "policy", "stage1 enforce, stage2 audit, u-boot enforce"),
+            (BOOT + "policy", "stage1 enforce, stage2 off, stage2 enforce, u-boot enforce"),
+            (BOOT + "measurements", MEASUREMENTS.replace("kernel verified", "kernel measured")),
+            (BOOT + "measurements", MEASUREMENTS.replace("stage2 enforce", "stage2 audit")),
+            (BOOT + "measurements", MEASUREMENTS.replace("ab" * 32, "0" * 64, 1)),
+            (BOOT + "measurements", MEASUREMENTS.rstrip()[:-1]),
+            (BOOT + "measurements", MEASUREMENTS * 2),
+            (BOOT + "measurements", MEASUREMENTS + "malformed\n"),
+        ):
+            with self.subTest(path=path, value=value):
+                self._enforced_boot()
+                _write(self.root, path, value)
+                self.assertEqual(self._probe({})["cells"]["secure-boot"]["status"], "warn")
+
+    def test_every_handoff_required_and_additional_efi_images_checked(self):
+        self._enforced_boot()
+        for missing in MEASUREMENTS.splitlines(keepends=True):
+            with self.subTest(component=missing.split()[2]):
+                _write(self.root, BOOT + "measurements", MEASUREMENTS.replace(missing, ""))
+                self.assertEqual(self._probe({})["cells"]["secure-boot"]["status"], "warn")
+        extra = MEASUREMENTS.splitlines(keepends=True)[0]
+        for verdict, status in (("verified", "pass"), ("measured", "warn")):
+            _write(self.root, BOOT + "measurements", MEASUREMENTS + extra.replace("verified", verdict))
+            self.assertEqual(self._probe({})["cells"]["secure-boot"]["status"], status)
+
+    def test_efi_variables_must_have_global_guid(self):
+        self._enforced_boot()
+        os.remove(sysfs.root(EFI % "SecureBoot"))
+        _write(self.root, "/sys/firmware/efi/efivars/SecureBoot-other", EFI_ATTRS + b"\x01")
+        doc = self._probe({})
+        self.assertIsNone(doc["suites"]["security"]["details"]["secure_boot"]["secure_boot"])
+        self.assertEqual(doc["cells"]["secure-boot"]["status"], "warn")
 
     def test_pre272_stub_warns(self):
         _write(self.root, "/sys/firmware/devicetree/base/chosen/aurora,os-fw-version", b"13.5\x00")

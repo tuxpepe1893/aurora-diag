@@ -11,7 +11,7 @@ from ..probe import timed
 NAME = "security"
 ORDER = 150
 TITLE = "Security & Firmware"
-DESCRIPTION = "Stub/system firmware (27.2) & Aura versions, UEFI Secure Boot, fwupd HSI, TPM, hardware AES"
+DESCRIPTION = "Firmware and Aura versions, boot-chain evidence, UEFI Secure Boot, fwupd HSI, TPM and SEP, hardware AES"
 CELLS = ("stub-272", "secure-boot", "device-security", "boot-attestation", "crypto-aes")
 
 
@@ -49,23 +49,83 @@ def _firmware_info():
 
 
 def _efi_u8(prefix):
-    edir = "/sys/firmware/efi/efivars"
-    for name in sysfs.listdir(edir):
-        if name.startswith(prefix + "-"):
-            try:
-                with open(sysfs.root(edir + "/" + name), "rb") as f:
-                    raw = f.read(64)
-            except OSError:
-                continue
-            if raw and len(raw) >= 5:
-                return raw[4]
-    return None
+    # Four efivarfs attribute bytes and one Boolean in the EFI global namespace.
+    path = "/sys/firmware/efi/efivars/" + prefix + "-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    try:
+        with open(sysfs.root(path), "rb") as f:
+            raw = f.read(6)
+    except OSError:
+        return None
+    return raw[4] if len(raw) == 5 and raw[4] in (0, 1) else None
 
 
 def _lockdown_mode():
     raw = sysfs.read("/sys/kernel/security/lockdown") or ""
-    m = re.search(r"\[([^\]]+)\]", raw)
-    return m.group(1) if m else (raw.strip() or None)
+    selected = re.findall(r"\[([^\]]+)\]", raw)
+    return selected[0] if len(selected) == 1 and selected[0] in (
+        "none", "integrity", "confidentiality") else None
+
+
+def _verified_measurements(text):
+    """Check the handoff evidence without exporting image or key digests."""
+    required = {("stage1", "next-stage"), ("stage2", "payloads"), ("stage2", "kernel"),
+                ("stage2", "dtb"), ("u-boot", "efi-image")}
+    seen = set()
+    for line in (text or "").splitlines():
+        fields = line.split()
+        if len(fields) != 5:
+            return False
+        stage, policy, component, verdict, digest = fields
+        if policy != "enforce" or verdict != "verified":
+            return False
+        if not re.fullmatch(r"[0-9a-f]{64}", digest) or digest == "0" * 64:
+            return False
+        key = (stage, component)
+        if key not in required and key != ("stage2", "initramfs"):
+            return False
+        # U-Boot can verify more than one EFI image during a boot.
+        if key in seen and key != ("u-boot", "efi-image"):
+            return False
+        seen.add(key)
+    return required <= seen
+
+
+def _boot_chain():
+    base = "/sys/firmware/aurora/boot_security/"
+    if not sysfs.isdir(base):
+        return None
+
+    def value(field, allowed):
+        raw = sysfs.read(base + field)
+        return raw if raw in allowed else None
+
+    stages = ("stage1", "stage2", "u-boot")
+    policies = {}
+    for entry in (sysfs.read(base + "policy") or "").split(","):
+        fields = entry.split()
+        if (len(fields) != 2 or fields[0] not in stages or fields[0] in policies
+                or fields[1] not in ("enforce", "audit", "off")):
+            policies = {}
+            break
+        policies[fields[0]] = fields[1]
+    flavour = sysfs.dt_strings("/sys/firmware/devicetree/base/chosen/aurora,boot-security/flavour")
+    record = {
+        "state": value("state", ("verified", "partial", "unverified", "none")),
+        "advisory": value("advisory", ("0", "1")),
+        "stage1_flavour": value("stage1_flavour", ("secure", "dev")),
+        "stage2_flavour": flavour[0] if flavour in (["secure"], ["dev"]) else None,
+        "uefi_secure_boot": value("uefi_secure_boot", ("enforcing", "audit", "off")),
+        "policies": policies,
+        "measurements_verified": _verified_measurements(sysfs.read(base + "measurements")),
+    }
+    record["reports_enforcement"] = (
+        record["state"] == "verified" and record["advisory"] == "0"
+        and record["stage1_flavour"] == record["stage2_flavour"] == "secure"
+        and record["uefi_secure_boot"] == "enforcing"
+        and all(policies.get(stage) == "enforce" for stage in stages)
+        and record["measurements_verified"]
+    )
+    return record
 
 
 def _daemon_hsi(timeout):
@@ -164,7 +224,8 @@ def _tpm_attestation():
             evlog = os.path.getsize(sysfs.root(evlog_path))
         except OSError:
             evlog = 0
-    return {"tpms": tpms, "event_log_bytes": evlog}
+    return {"tpms": tpms, "event_log_bytes": evlog,
+            "sep_attest_present": sysfs.exists("/dev/sep-attest")}
 
 
 def _crypto_aes():
@@ -233,21 +294,31 @@ def run(machine, options):
             checks.append(suite.row("security.stub_fw", "skip", "no os-fw/system-fw version properties in DT /chosen", cell="stub-272"))
             cells["stub-272"] = suite.cell("skip", "untested", "no stub firmware version in DT /chosen", passive=True)
 
-    # 2. UEFI Secure Boot + kernel lockdown
+    # 2. UEFI and lockdown can both be active with an unverified Stage 2 payload.
     sb = _efi_u8("SecureBoot")
     sm = _efi_u8("SetupMode")
     ld = _lockdown_mode()
-    details["secure_boot"] = {"secure_boot": sb, "setup_mode": sm, "lockdown": ld}
-    if sb == 1 and ld in ("integrity", "confidentiality"):
-        checks.append(suite.row("security.secure_boot", "pass", "UEFI SecureBoot=1, lockdown=%s" % ld, cell="secure-boot"))
-        cells["secure-boot"] = suite.cell("pass", "working", "SecureBoot=1, lockdown=%s" % ld, passive=True)
-    elif sb == 1:
-        checks.append(suite.row("security.secure_boot", "warn", "UEFI SecureBoot=1 but lockdown=%s" % (ld or "unknown"), cell="secure-boot"))
-        cells["secure-boot"] = suite.cell("warn", "partial", "SecureBoot=1, lockdown=%s" % (ld or "unknown"), passive=True)
+    chain, _ = timed(_boot_chain, timeout)
+    details["secure_boot"] = {"secure_boot": sb, "setup_mode": sm, "lockdown": ld, "chain": chain}
+    summary = "UEFI SecureBoot=%s, SetupMode=%s, lockdown=%s" % (
+        sb if sb is not None else "?", sm if sm is not None else "?", ld or "unknown")
+    if chain:
+        modes = ", ".join(stage + " " + chain["policies"].get(stage, "?")
+                          for stage in ("stage1", "stage2", "u-boot"))
+        summary += ", chain=%s (%s)" % (chain["state"] or "unknown", modes)
+        if not chain["reports_enforcement"]:
+            summary += ", enforcement unconfirmed"
     else:
-        why = "UEFI Secure Boot %s (lockdown=%s)" % ("disabled" if sb == 0 else "unavailable", ld or "unknown")
-        checks.append(suite.row("security.secure_boot", "skip", why, cell="secure-boot"))
-        cells["secure-boot"] = suite.cell("skip", "untested", why, passive=True)
+        summary += ", Aurora chain unavailable"
+    level = "skip" if sb is None and not chain else "warn"
+    if (sb == 1 and sm == 0 and ld in ("integrity", "confidentiality")
+            and chain and chain["reports_enforcement"]):
+        level = "pass"
+        summary += ", UKI identity and refusal tests pending"
+    # A passive handoff report cannot qualify refusal of an unsigned boot.
+    checks.append(suite.row("security.secure_boot", level, summary, cell="secure-boot"))
+    state = "partial" if sb == 1 or chain else "untested"
+    cells["secure-boot"] = suite.cell(level, state, summary, passive=True)
 
     # 3. Device Security (fwupd HSI)
     ds, dserr = timed(_device_security, min(timeout, 6.0), min(timeout, 5.0))
@@ -266,6 +337,14 @@ def run(machine, options):
         ds["failed_count"] = ds["attr_count"] - ds["passed_count"] - ds["missing_count"]
         summary = "fwupd reports %d/%d successful, %d unsuccessful, %d missing data (%s)" % (
             ds["passed_count"], ds["attr_count"], ds["failed_count"], ds["missing_count"], rating)
+        if any(row["id"] == "org.fwupd.hsi.Mtd.Locked" and row["missing_data"]
+               for row in ds["attributes"]):
+            # The controller's software write guard cannot establish a hardware lock.
+            guard = sysfs.read("/sys/module/spi_apple_qspi/parameters/read_only")
+            if guard in ("Y", "1", "N", "0"):
+                ds["qspi_read_only"] = guard in ("Y", "1")
+                summary += ", QSPI driver read-only mode %s (hardware lock unknown)" % (
+                    "on" if ds["qspi_read_only"] else "off")
         complete = ds["passed_count"] == ds["attr_count"] and "!" not in (hsi or "")
         level = "pass" if complete else "warn"
         checks.append(suite.row("security.device_security", level, summary, cell="device-security"))
@@ -286,6 +365,10 @@ def run(machine, options):
             desc = "%s present, no binary_bios_measurements log" % ", ".join(tpm["tpms"])
             checks.append(suite.row("security.boot_attestation", "warn", desc, cell="boot-attestation"))
             cells["boot-attestation"] = suite.cell("warn", "partial", desc, passive=True)
+        elif tpm["sep_attest_present"]:
+            desc = "SEP attestation interface present, no TPM exposed, quote untested"
+            checks.append(suite.row("security.boot_attestation", "skip", desc, cell="boot-attestation"))
+            cells["boot-attestation"] = suite.cell("skip", "untested", desc, passive=True)
         else:
             checks.append(suite.row("security.boot_attestation", "skip", "no TPM device exposed for measured boot", cell="boot-attestation"))
             cells["boot-attestation"] = suite.cell("skip", "untested", "no TPM device exposed", passive=True)
