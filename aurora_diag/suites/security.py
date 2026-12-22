@@ -30,7 +30,7 @@ def _fw_tuple(ver):
     if not ver:
         return None
     # A malformed value beginning with a release number is not a confirmed release.
-    m = re.fullmatch(r"([0-9]{1,3})\.([0-9]{1,3})(?:\.([0-9]{1,3}))?", ver.strip())
+    m = re.fullmatch(r"([0-9]{1,3})\.([0-9]{1,3})(?:\.([0-9]{1,3}))?(?: beta| RC)?", ver.strip())
     if not m:
         return None
     return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
@@ -159,7 +159,8 @@ def _security_attributes(attrs):
         key = attr.get("AppstreamId") or attr.get("AppStreamId")
         if not isinstance(key, str) or not re.fullmatch(r"org\.fwupd\.hsi\.[A-Za-z0-9_.-]{1,96}", key):
             key = None
-        result = attr.get("HsiResult")
+        # fwupd omits HsiResult for some missing-data rows. Keep the other checks.
+        result = attr.get("HsiResult", "unknown" if "missing-data" in flags else None)
         if not isinstance(result, str) or not re.fullmatch(r"[a-z0-9-]{1,48}", result):
             return None
         # Results are check-specific. For example, Uefi.Db "not-found" can

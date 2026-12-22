@@ -92,6 +92,20 @@ class SuiteSecurityTest(unittest.TestCase):
         self.assertEqual((cell["status"], cell["hv_state"]), ("warn", "partial"))
         self.assertIn("no overall HSI rating", cell["summary"])
 
+    def test_missing_fwupd_result_preserves_other_failures(self):
+        doc = self._probe({"SecurityAttributes": [
+            {"HsiResult": "enabled", "Flags": ["success"]},
+            {"HsiResult": "not-enabled"},
+            {"AppstreamId": "org.fwupd.hsi.Iommu", "Flags": ["missing-data", "success"]},
+        ]})
+        ds = doc["suites"]["security"]["details"]["device_security"]
+        self.assertEqual((ds["attr_count"], ds["passed_count"], ds["missing_count"]), (3, 1, 1))
+        self.assertEqual(ds["attributes"][2]["result"], "unknown")
+        self.assertFalse(ds["attributes"][2]["success"])
+        cell = doc["cells"]["device-security"]
+        self.assertEqual(cell["status"], "warn")
+        self.assertIn("1 unsuccessful", cell["summary"])
+
     def test_qspi_driver_guard_cannot_satisfy_missing_hardware_lock_data(self):
         attrs = [{"AppstreamId": "org.fwupd.hsi.Mtd.Locked", "HsiResult": "not-supported",
                   "Flags": ["missing-data"]}]
@@ -251,6 +265,8 @@ class SuiteSecurityTest(unittest.TestCase):
             ("unknown", "27.3", "warn", "partial", "unconfirmed OS firmware"),
             ("unknown", "unknown", "warn", "untested", "unconfirmed OS and system firmware"),
             ("26.6.2", "unknown", "warn", "partial", "pre-27.2"),
+            ("27.3 beta", "27.3 RC", "pass", "working", "27.2+ stub"),
+            ("27.3 betaX", "27.3", "warn", "partial", "unconfirmed OS firmware"),
             ("27.2", "27.3", "pass", "working", "27.2+ stub"),
             (None, None, "skip", "untested", "no os-fw"),
         ):
