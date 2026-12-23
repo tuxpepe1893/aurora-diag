@@ -155,58 +155,22 @@ class DisplayHardeningTests(HardeningTestBase):
 
 
 class AudioHardeningTests(HardeningTestBase):
-    def test_tail_jsonl_returns_only_dict_and_drops_truncated_head(self):
-        # Non-dict JSON values at the end must be skipped until the last dict object.
-        _write(self.root, "/run/speakerguardd/shadow.jsonl",
-               '{"t": 1, "gov": "ok"}\n[1, 2, 3]\n123\n"str"\nnull\n')
-        self.assertEqual(audio.tail_jsonl("/run/speakerguardd/shadow.jsonl"), {"t": 1, "gov": "ok"})
-
-        # Only non-dict lines -> None.
-        _write(self.root, "/run/speakerguardd/only_list.jsonl", '[1, 2]\nnull\n')
-        self.assertIsNone(audio.tail_jsonl("/run/speakerguardd/only_list.jsonl"))
-
-        # Seeking into the middle of a line whose suffix happens to be a valid JSON object
-        # must NOT parse that truncated fragment.
-        prefix = '{"pad": "' + ("a" * 80) + '", "nested": '
-        # Omit the trailing closing brace so the full line is invalid JSON,
-        # while the tail slice '{"inner": 99}\n' IS a valid JSON object on its own.
-        broken_line = prefix + '{"inner": 99}\n'
-        _write(self.root, "/run/speakerguardd/trunc.jsonl", broken_line)
-        self.assertIsNone(audio.tail_jsonl("/run/speakerguardd/trunc.jsonl", nbytes=20))
-
-        # When nbytes lands cleanly on a line boundary (preceded by \n), the complete line is kept.
-        two = '{"a": 1}\n{"b": 2}\n'
-        _write(self.root, "/run/speakerguardd/exact.jsonl", two)
-        self.assertEqual(audio.tail_jsonl("/run/speakerguardd/exact.jsonl", nbytes=len('{"b": 2}\n')),
-                         {"b": 2})
-
-        # Non-UTF-8 garbage at EOF is ignored cleanly.
-        _write_bytes(self.root, "/run/speakerguardd/badutf8.jsonl", b'{"t": 7}\n\xff\xfe\n')
-        self.assertEqual(audio.tail_jsonl("/run/speakerguardd/badutf8.jsonl"), {"t": 7})
-
-    def test_speaker_protection_handles_malformed_shadow_spk(self):
-        _write(self.root, "/run/speakerguardd/shadow.jsonl",
-               json.dumps({"t": 42, "gov": "normal", "spk": "not-a-list"}) + "\n")
-        with mock.patch.object(audio, "_systemctl_active", return_value="active"):
-            rs = {r["id"]: r["value"] for r in audio.speaker_protection()}
-        self.assertEqual(rs["speaker.speakerguardd.shadow.t"], 42)
-
-        _write(self.root, "/run/speakerguardd/shadow.jsonl",
-               json.dumps({"t": 43, "spk": [None, "bad", {"n": "left", "temp": 31.5}]}) + "\n")
-        with mock.patch.object(audio, "_systemctl_active", return_value="active"):
-            rs = {r["id"]: r["value"] for r in audio.speaker_protection()}
-        self.assertEqual(rs["speaker.speakerguardd.shadow.left.temp"], 31.5)
-
-    def test_parse_speakerguardd_state_rejects_nonfinite_floats(self):
-        text = "sgv1\n# spk name temp_C gain_dB\nspk left nan -inf\nspk right 32.5 inf\nend\n"
-        parsed = audio.parse_speakerguardd_state(text)
-        recs = parsed["blocks"]["spk"]
-        self.assertEqual(recs[0]["temp_C"], "nan")
-        self.assertEqual(recs[0]["gain_dB"], "-inf")
-        self.assertEqual(recs[1]["temp_C"], 32.5)
-        self.assertEqual(recs[1]["gain_dB"], "inf")
+    def test_speakerguardd_state_that_is_malformed(self):
+        _write(self.root, "/run/speakerguardd/state",
+               "speakerguardd-state 3\narmed\narmed 1\nservice active\nstate x\nage 99\n\nspeaker before 1.0\n# speaker name t_coil_C reduction_dB\n"
+               "speaker left nan -inf\nspeaker right 32.5 0.000\nspeaker huge " + "9" * 400 + " 0\nspeaker short 1.0\nspeaker\n# end of")
+        with mock.patch.object(audio, "_daemon_units", return_value={}):
+            rs = audio.speaker_protection()
+        by = {r["id"].replace("speaker.speakerguardd.", ""): r["value"] for r in rs if r["path"] == audio.SG_STATE}
+        # Nothing in the file can stand in for what the tool found out itself.
+        self.assertEqual(len({r["id"] for r in rs}), len(rs))
+        self.assertLess(by.pop("age"), 60)
+        self.assertEqual(by, {"speakerguardd-state": 3, "armed": 1, "speaker.left.t_coil_C": "nan",
+                              "speaker.left.reduction_dB": "-inf", "speaker.right.t_coil_C": 32.5,
+                              "speaker.right.reduction_dB": 0.0, "speaker.huge.t_coil_C": "9" * 400,
+                              "speaker.huge.reduction_dB": 0})
         # Must serialise cleanly with allow_nan=False
-        json.dumps(parsed, allow_nan=False)
+        json.dumps(rs, allow_nan=False)
 
     def test_alsa_controls_card_fallback_numeric_sort_and_amixer_errors(self):
         _write(self.root, "/proc/asound/card2/id", "J316\n")
@@ -245,16 +209,16 @@ class AudioHardeningTests(HardeningTestBase):
         self.assertIn("alsa.J316.Master", ctrl_ids)
         self.assertNotIn("alsa.USB.Ghost", ctrl_ids)
 
-    def test_systemctl_active_uses_errors_replace(self):
+    def test_daemon_units_uses_errors_replace(self):
         seen_kw = {}
 
         def fake_run(cmd, **kw):
             seen_kw.update(kw)
-            return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="Id=speakerguardd.service\nActiveState=active\n", stderr="")
 
         with mock.patch("shutil.which", return_value="/usr/bin/systemctl"), \
              mock.patch("subprocess.run", side_effect=fake_run):
-            self.assertEqual(audio._systemctl_active("speakerguardd.service"), "active")
+            self.assertEqual(audio._daemon_units(), {"speakerguardd": ("active", None)})
         self.assertEqual(seen_kw.get("errors"), "replace")
 
 

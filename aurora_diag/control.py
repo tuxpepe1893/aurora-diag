@@ -84,8 +84,6 @@ def refusal(path, machine=None, allow_unknown=False):
     for p in (norm, real):
         m = re.match(r"^/sys/module/([^/]+)/parameters/([^/]+)$", p)
         if m and DENY_PARAMS.search("%s.%s" % m.groups()):
-            if m.group(2) == "fan_control":
-                return "macsmc_hwmon.fan_control only takes effect at probe and taints the kernel: boot with macsmc_hwmon.fan_control=1"
             return "module parameter %s.%s is read-only (speaker, boot chain or probe-time safety)" % m.groups()
         m = re.match(r"^(.*/thermal_zone\d+)/trip_point_(\d+)_(temp|hyst)$", p)
         if m:

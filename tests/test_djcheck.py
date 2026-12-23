@@ -14,12 +14,14 @@ import tarfile
 import sys
 import tempfile
 import unittest
+import unittest.mock
+from unittest import mock
 import wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from aurora_diag import djcheck  # noqa: E402
+from aurora_diag import audio, djcheck, services  # noqa: E402
 
 
 def adt_node(props, children=()):
@@ -85,6 +87,20 @@ class Verdict(unittest.TestCase):
         self.assertEqual(djcheck.verdict([row("B speaker info", "FAIL")]), "PASS")
 
 
+class LinuxAurora(unittest.TestCase):
+    def test_compares_the_whole_version(self):
+        for version, result in (("7.3.0.aurora1-26", "FAIL"), ("7.3.0.aurora1-27", "PASS"),
+                                # Omarchy's own builds count up the aurora number.
+                                ("7.2.11.aurora16-1", "FAIL"), ("7.3.0.aurora18-2", "PASS"),
+                                ("7.4.0.aurora2-1", "PASS")):
+            pacman = {"-Q": "linux-aurora %s\n" % version, "-Qoq": "linux-aurora\nlinux-aurora-headers\n"}
+            c = djcheck.Check(None, str, "arch")
+            with self.subTest(version), \
+                 mock.patch.object(djcheck, "run", lambda cmd, *a, **kw: (0, pacman.get(cmd[1], ""))):
+                c.kernel()
+                self.assertEqual(djcheck.verdict(c.rows), result)
+
+
 class Tone(unittest.TestCase):
     def test_tone_level(self):
         with tempfile.TemporaryDirectory() as d:
@@ -96,6 +112,49 @@ class Tone(unittest.TestCase):
                 data = w.readframes(w.getnframes())
             peak = max(abs(v) for v in struct.unpack("<%dh" % (len(data) // 2), data))
             self.assertLessEqual(peak, int(32767 * 0.25) + 1)
+
+
+class Listening(unittest.TestCase):
+    """The one step that makes a sound. No command runs here: `run` only takes notes."""
+
+    V2 = {"v2": "active", "speakersafetyd": "inactive", "service": "inactive", "k114": "inactive", "v2_graph": "pass"}
+
+    def listen(self, *states, answer="y"):
+        """The step while the daemons go through these states; the last one stays. Returns (tones played, prompts, rows)."""
+        chk = djcheck.Check({"name": "someone", "uid": 1000, "session": True}, lambda s: s, "arch")
+        states, ran, tty = list(states), [], unittest.mock.Mock()
+        tty.readline.return_value = answer + "\n"
+        with unittest.mock.patch.object(services, "speakerguardd", side_effect=lambda: states.pop(0) if states[1:] else states[0]), \
+             unittest.mock.patch.object(djcheck, "run", side_effect=lambda cmd, *a, **k: (ran.append(cmd[0]), (0, ""))[1]), \
+             unittest.mock.patch.object(djcheck, "tone_file", lambda p: open(p, "w").close()):
+            djcheck.listening(chk, tty)
+        self.assertLessEqual(set(ran), {"pw-play", "pw-top", "journalctl"})
+        said = "".join(c.args[0] for c in tty.write.call_args_list)
+        return ran.count("pw-play"), said.count("Play the test tone now?"), {r["check"]: (r["status"], r["detail"]) for r in chk.rows}
+
+    def test_plays_only_while_a_daemon_protects_the_speakers(self):
+        self.assertEqual(self.listen(self.V2)[:2], (3, 1))
+        self.assertEqual(self.listen(self.V2, answer="n")[:2], (0, 1))
+        legacy = dict(self.V2, v2="inactive", v2_graph=None)
+        self.assertEqual(self.listen(dict(legacy, speakersafetyd="active"))[:2], (3, 1))
+        self.assertEqual(self.listen(dict(legacy, service="active", armed=1, hottest_coil_C=50.0, state_age_s=0.4))[:2], (3, 1))
+        for bad in (dict(speakersafetyd="active"), dict(service="active"), dict(k114="active"), dict(speakersafetyd="activating"),
+                    dict(v2="failed"), dict(v2="activating"), dict(v2="inactive"), dict(v2=None), dict(v2_graph="fail"),
+                    dict(v2_graph=None), dict(v2_steps={"selfcheck": "failed"}), dict(legacy, service="active"),
+                    dict(legacy, service="active", armed=1, hottest_coil_C=50.0, state_age_s=60),
+                    dict(v2="inactive", has_speaker=False)):
+            with self.subTest(bad=bad):
+                sg = dict(self.V2, **bad)
+                played, asked, rows = self.listen(sg)
+                self.assertEqual((played, asked), (0, 0))
+                self.assertEqual(rows, {"listening step": (djcheck.SKIP, "nothing played: " + services.speaker_verdict(sg)[1])})
+
+    def test_a_daemon_that_fails_in_the_meantime_stops_it(self):
+        dead = dict(self.V2, v2="failed")
+        played, asked, rows = self.listen(self.V2, dead)
+        self.assertEqual((played, asked, list(rows)), (0, 1, ["listening step"]))
+        played, _, rows = self.listen(self.V2, self.V2, dead)
+        self.assertEqual((played, rows["test tone"]), (1, (djcheck.WARN, "stopped after 1 of 3: speakerguardd v2 failed")))
 
 
 class Report(unittest.TestCase):
@@ -224,6 +283,59 @@ class OneLiner(unittest.TestCase):
         self.assertEqual(lines[1:5], ["sha256sum root=0", "sudo", "sha256sum root=1", "tar root=1"])
 
 
+REAL_GATES = djcheck.GATES
+
+
+class GatePath(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.gates = []
+        for name in ("unit", "package"):
+            gate = os.path.join(d.name, name, "speakerguardd-gate")
+            os.mkdir(os.path.dirname(gate))
+            with open(gate, "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(gate, 0o755)
+            self.gates.append(gate)
+        p = unittest.mock.patch.object(djcheck, "GATES", (os.path.join(d.name, "nowhere"), self.gates[1]))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def gate(self, path):
+        """gate_path() when the unit's ExecCondition= names path (None: a masked or absent unit)."""
+        show = "ExecCondition=" + ("{ path=%s ; argv[]=%s v2 ; ignore_errors=no ; pid=0 }" % (path, path) if path else "")
+        with unittest.mock.patch.object(djcheck, "out", return_value=show):
+            return djcheck.gate_path()
+
+    def test_the_unit_names_the_gate(self):
+        self.assertEqual(self.gate(self.gates[0]), self.gates[0])
+
+    def test_a_masked_unit_names_none(self):
+        self.assertEqual(self.gate(None), self.gates[1])
+        os.unlink(self.gates[1])
+        self.assertIsNone(self.gate(None))
+
+    def test_a_masked_unit_on_each_distribution(self):
+        for path in ("/usr/libexec/speakerguardd-v2/speakerguardd-gate", "/usr/lib/speakerguardd-v2/speakerguardd-gate"):
+            with unittest.mock.patch.object(djcheck, "GATES", REAL_GATES), \
+                 unittest.mock.patch.object(djcheck.os, "access", lambda p, mode: p == path):
+                self.assertEqual(self.gate(None), path)
+
+    def test_speaker_info_asks_that_gate(self):
+        c = djcheck.Check(None, lambda s: s, "rpm")
+        c.pk = unittest.mock.Mock()
+        c.pk.version.return_value = None
+        c.state_dirs = c.pipewire = c.journals = lambda g: None
+        for gate, want in ((self.gates[0], "v2 may run"), (None, "not found")):
+            with unittest.mock.patch.object(djcheck, "gate_path", return_value=gate), \
+                 unittest.mock.patch.object(djcheck, "adt_audio", return_value=(None, "no ADT")), \
+                 unittest.mock.patch.object(djcheck, "run", return_value=(0, "v2 may run\n")) as run:
+                c.speaker_info()
+            self.assertEqual([call.args[0][:2] for call in run.call_args_list], [[gate, "explain"]] if gate else [])
+            self.assertEqual([r["detail"] for r in c.rows if r["check"] == "speakerguardd-gate"][-1], want)
+
+
 class SpeakerOwnerVerdict(unittest.TestCase):
     """speakerguardd v2 is the published default; legacy daemons warn."""
 
@@ -251,7 +363,9 @@ class SpeakerOwnerVerdict(unittest.TestCase):
                 return pcm_status
             return None
 
+        sg = {key: fake_unit_state(unit + ".service")["ActiveState"] for unit, (key, _) in audio.DAEMONS.items()}
         with unittest.mock.patch.object(djcheck, "unit_state", side_effect=fake_unit_state), \
+             unittest.mock.patch.object(djcheck.services, "speakerguardd", return_value=sg), \
              unittest.mock.patch.object(djcheck, "out", side_effect=fake_out), \
              unittest.mock.patch.object(djcheck, "read", side_effect=fake_read):
             checker.speaker_fix()
@@ -263,7 +377,7 @@ class SpeakerOwnerVerdict(unittest.TestCase):
             "macaudio: Speaker protection granted",
         )
         self.assertEqual(rows["protection daemon active"][0], djcheck.PASS)
-        self.assertIn(djcheck.V2, rows["protection daemon active"][1])
+        self.assertIn("speakerguardd v2 active", rows["protection daemon active"][1])
         self.assertEqual(rows["sense PCM open"][0], djcheck.PASS)
         self.assertEqual(rows["speakers unlocked (v2 lease)"][0], djcheck.PASS)
 
@@ -313,7 +427,7 @@ class SpeakerOwnerVerdict(unittest.TestCase):
         self.assertEqual(rows["protection daemon active"][0], djcheck.WARN)
         self.assertIn("legacy", rows["protection daemon active"][1])
 
-    def test_multiple_active_warns(self):
+    def test_multiple_active_fail(self):
         rows = self._run_group_a(
             {
                 djcheck.V2: {"ActiveState": "active", "SubState": "running", "NRestarts": "0"},
@@ -321,8 +435,8 @@ class SpeakerOwnerVerdict(unittest.TestCase):
             },
             "macaudio: Speaker protection granted",
         )
-        self.assertEqual(rows["protection daemon active"][0], djcheck.WARN)
-        self.assertIn("multiple", rows["protection daemon active"][1])
+        self.assertEqual(rows["protection daemon active"][0], djcheck.FAIL)
+        self.assertIn("only one", rows["protection daemon active"][1])
 
 
 

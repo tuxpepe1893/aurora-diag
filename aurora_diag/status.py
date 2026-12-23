@@ -246,20 +246,8 @@ def services_rows():
     rows = []
     sg, err = timed(services.speakerguardd, 6)
     if not err:
-        if sg.get("v2") in ("active", "failed"):
-            lvl = "fail" if sg["v2"] == "failed" else ("ok" if sg.get("v2_graph") in (None, "pass") else "warn")
-            rows.append({"unit": "speaker protection", "level": lvl,
-                         "detail": "speakerguardd v2 %s, graph %s" % (sg["v2"], sg.get("v2_graph") or "unreadable (needs root)")})
-        else:
-            svc = sg.get("service")
-            alt = sg.get("speakersafetyd")
-            if svc == "active" or alt == "active":
-                lvl, det = "ok", "speakerguardd %s, speakersafetyd %s" % (svc, alt)
-            elif "failed" in (svc, alt):
-                lvl, det = "fail", "speakerguardd %s, speakersafetyd %s" % (svc, alt)
-            else:
-                lvl, det = "off", "no speaker protection daemon running (speakers stay locked by the kernel)"
-            rows.append({"unit": "speaker protection", "level": lvl, "detail": det})
+        lvl, det = services.speaker_verdict(sg)
+        rows.append({"unit": "speaker protection", "level": lvl, "detail": det})
     units, err = timed(services.system_units, 8)
     for u in units or []:
         if u["unit"] == services.GPU_READY:

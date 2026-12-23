@@ -33,7 +33,6 @@ Every line has these fields.
 | guard_start_failed | how, error | it didn't. The fans are handed back |
 | guard_run | max_temp | the guard loop started |
 | guard_exit | reason, restored, failed | the guard handed the fans back |
-| notch | on, live | `display notch` |
 | action | what, ... | a one-off action such as a DRM reprobe |
 | hold_exit, tui_start, tui_exit | restored, failed, kept | session ends |
 | result | result | the command's result object |

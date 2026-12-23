@@ -643,45 +643,23 @@ def cached(key, ttl, fn):
 
 
 def audio_section(rs=None):
-    from . import audio
+    from . import audio, services
     rs = rs if rs is not None else audio.speaker_protection()
-    byid = {r["id"]: r["value"] for r in rs}
-    coils = [r["value"] for r in rs if r["attr"] in ("t_coil_C", "ff_coil_C", "vi_coil_C") and isinstance(r["value"], float)]
-    sg = {"service": byid.get("speaker.speakerguardd.service"), "armed": byid.get("speaker.speakerguardd.armed"),
-          "governor": byid.get("speaker.speakerguardd.shadow.gov"), "hottest_coil_C": max(coils) if coils else None}
-    blocks = {}
+    model = {}
     meta = []
     for r in rs:
-        parts = r["id"].split(".")
-        if r["id"].startswith("speaker.speakerguardd.") and len(parts) >= 5:
-            blk, name, field = parts[2], parts[3], ".".join(parts[4:])
-            blocks.setdefault(blk, {}).setdefault(name, {})[field] = r
+        if r["id"].startswith("speaker.speakerguardd.speaker."):
+            v = r["value"]
+            model.setdefault(r["label"].split()[1], {})[r["attr"]] = (
+                ("%.3f" if abs(v) < 10 else "%.2f") % v if isinstance(v, float) else v)
         elif r["id"].startswith("speaker."):
-            meta.append([".".join(parts[1:]), "%s%s" % (r["value"], (" " + r["unit"]) if r.get("unit") else "")])
+            meta.append([r["id"].split(".", 1)[1], "%s%s" % (r["value"], (" " + r["unit"]) if r.get("unit") else "")])
     tables = [table("Protection state", ("field", "value"), meta)]
-    hottest = None
-    for blk, spk in blocks.items():
-        fields = []
-        for n in spk.values():
-            for k in n:
-                if k not in fields:
-                    fields.append(k)
-        rows = []
-        for n, f in spk.items():
-            row = [n]
-            for k in fields:
-                r = f.get(k)
-                v = r["value"] if r else ""
-                if isinstance(v, float):
-                    v = "%.3f" % v if abs(v) < 10 else "%.2f" % v
-                row.append(v)
-                if r and k in ("t_coil_C",) and isinstance(r["value"], float):
-                    hottest = max(hottest or -1e9, r["value"])
-            rows.append(row)
-        title = {"speaker": "Speakers (speakerguardd model: coil and magnet temperature, power, measured V)",
-                 "asahi": "Reference model (legacy): temperatures, holds, gain",
-                 "shadow": "Shadow governor"}.get(blk, blk)
-        tables.append(table(title, ["speaker"] + fields, rows))
+    sg = services.speakerguardd(rs)
+    if model:
+        title = "Speakers (speakerguardd model: %s)" if sg["model_live"] else "Last speakerguardd model, not known to be live (%s)"
+        tables.append(table(title % "coil and magnet temperature, power, measured V",
+                            ["speaker"] + list(next(iter(model.values()))), [[n] + list(f.values()) for n, f in model.items()]))
     amps = []
     for h in sysfs.listdir("/sys/class/hwmon"):
         d = "/sys/class/hwmon/" + h
@@ -715,36 +693,17 @@ def audio_section(rs=None):
         if rc == 0 and out.strip():
             mute = out.strip()
             tables.insert(1, table("Default output (PipeWire, %s)" % u.pw_name, ("field", "value"), [["volume", out.strip()]]))
-    svc = sg.get("service")
-    v2 = byid.get("speaker.speakerguardd-v2.service")
-    v2_graph = byid.get("speaker.speakerguardd-v2.graph.result")
-    v2_amps = [v for k, v in byid.items() if k.startswith("speaker.speakerguardd-v2.session.") and k.endswith(".amps")]
-    if v2 in ("active", "failed"):
-        # speakerguardd v2 governs the speakers; the older daemons stay down beside it.
-        v2_lvl = "fail" if v2 == "failed" else ("ok" if v2_graph in (None, "pass") else "warn")
-        prot = item("speakerguardd", v2_lvl, "speakerguardd v2 %s, graph %s, amps %s" % (
-            v2, v2_graph or "unreadable (needs root)", v2_amps[0] if v2_amps else "-"))
-        svc_shown = "v2 " + v2
-    else:
-        prot = item("speakerguardd", "ok" if svc == "active" else ("absent" if svc in (None, "unknown", "inactive") and not blocks else "warn"),
-                    "speakerguardd %s, armed %s, governor %s, hottest coil %s C" % (svc, sg.get("armed"), sg.get("governor"), sg.get("hottest_coil_C")))
-        v2_lvl = None
-        svc_shown = svc
-    items = [prot,
-             item("speaker model", "ok" if blocks else ("off" if v2_lvl else "absent"),
-                  ("%d speakers modelled" % len(blocks.get("speaker", {}))) if blocks else
-                  ("speakerguardd v2 keeps its model inside the daemon" if v2_lvl else
-                   "no /run/speakerguardd/state (needs root, or speakerguardd is not running)")),
+    lvl, prot = services.speaker_verdict(sg)
+    items = [item("speakerguardd", "absent" if lvl == "off" else lvl, prot),
              item("amplifier temperatures", "ok" if amps else "absent", "%d amps" % len(amps) if amps else "no amplifier hwmon device"),
              item("ALSA cards", "ok" if cards else "absent", ", ".join(c[1] for c in cards) if cards else "no sound card"),
              item("default output", "ok" if mute else "absent", mute or "no desktop session with PipeWire to ask")]
-    lvl = v2_lvl or ("ok" if svc == "active" else ("warn" if blocks or svc == "failed" else "off"))
     return section("audio", "Audio & speaker protection", items, tables,
-                   headline=("speakerguardd v2 %s\ngraph %s" % (v2, v2_graph or "-")) if v2_lvl else
-                   "%s, armed %s\nhottest coil %s" % (svc or "-", sg.get("armed"), ("%.1f C" % hottest) if hottest is not None else "-"),
-                   spark=hottest, level=lvl,
-                   facts={"cards": [c[1] for c in cards], "speakers": sorted(blocks.get("speaker", {})), "amps": len(amps),
-                          "speakerguardd": svc_shown})
+                   headline=re.split(r": | \(", prot)[0].replace(", ", "\n", 1), level=lvl,
+                   spark=sg["hottest_coil_C"] if sg["model_live"] else None,
+                   facts={"cards": [c[1] for c in cards], "speakers": sorted(model), "amps": len(amps),
+                          "speakerguardd": ", ".join(("" if key == "service" else key + " ") + sg[key] for key, _ in audio.DAEMONS.values()
+                                                     if sg[key] in ("active", "failed")) or sg["service"]})
 
 
 # -- sensors: IIO, motion, lid, buttons, jack ------------------------------------------
@@ -1042,6 +1001,7 @@ def _gdctl():
 def display():
     from . import edid as E
     from . import kms
+    from .display import notch_status
     dcps, ordered = _dcp_nodes()
     cards = []
     for c in sysfs.listdir("/sys/class/drm"):
@@ -1222,9 +1182,9 @@ def display():
     else:
         items.append(item("backlight", "absent", "no backlight class device"))
     notch = next((x["notch_height"] for x in dcps if x["notch_height"]), None)
-    show = sysfs.read("/sys/module/appledrm/parameters/show_notch")
+    state = notch_status()["notch"]
     items.append(item("notch", "ok" if notch else "absent",
-                      ("notch %s px (apple,notch-height), appledrm show_notch=%s" % (notch, show)) if notch else "no apple,notch-height on any DCP node (no notch, or the DT does not describe it)"))
+                      ("notch %s px (apple,notch-height), %s" % (notch, state or "no run-time setting")) if notch else "no apple,notch-height on any DCP node (no notch, or the DT does not describe it)"))
     gd, why = _gdctl()
     if gd:
         tables.append(table("GNOME's view (gdctl show)", ("line",), [[l] for l in gd[:80]]))
@@ -1238,6 +1198,10 @@ def display():
 
 
 # -- radio ---------------------------------------------------------------------------
+
+# The overview tile shows this much of a network name; dashboard.redact() looks for it.
+TILE_SSID = 16
+
 
 def _ethtool_drvinfo(ifname):
     """ETHTOOL_GDRVINFO through SIOCETHTOOL: driver, version, firmware."""
@@ -1343,7 +1307,7 @@ def radio():
                                                                      (", %s %s" % (_band(freq), lk.get("signal", ""))) if ssid else "")))
         facts["wifi"][n] = {"driver": drv, "firmware": fwv, "phy": bool(phy)}
         if ssid:
-            head.append("%s %s" % (ssid[:16], lk.get("signal", "")))
+            head.append("%s %s" % (ssid[:TILE_SSID], lk.get("signal", "")))
     if not wl:
         items.append(item("Wi-Fi", "absent", "no wireless network interface (no cfg80211 device registered)"))
     hcis = sysfs.listdir("/sys/class/bluetooth")

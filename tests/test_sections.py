@@ -259,6 +259,7 @@ class TestSections(Base):
         self.assertIn("Apple Panel", e["detail"])
         notch = next(i for i in s["items"] if i["key"] == "notch")
         self.assertIn("74", notch["detail"])
+        self.assertIn("hidden", notch["detail"])
         self.assertEqual(s["facts"]["connectors"]["eDP-1"]["edid_name"], "Apple Panel")
 
     def test_backlight_with_disconnected_panel(self):

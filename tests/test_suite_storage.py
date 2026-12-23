@@ -55,7 +55,10 @@ class SuiteStorageTest(unittest.TestCase):
                 "unsafe_shutdowns": 1,
             },
         }
+        # The suite also warns when "/" is nearly full. Here that would be the disk of the test machine.
+        disk = mock.Mock(f_frsize=4096, f_blocks=100_000_000, f_bavail=50_000_000)
         with mock.patch("os.geteuid", return_value=0), \
+             mock.patch("os.statvfs", return_value=disk), \
              mock.patch.object(suite, "run_cmd", return_value=(0, json.dumps(smart_doc), "", None)):
             doc = suite.run_suites(m, names=["storage"], redactor=red)
         self.assertEqual(doc["result"], "pass")

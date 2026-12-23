@@ -10,6 +10,7 @@ import math
 import os
 import stat
 import threading
+import time
 
 ROOT = os.environ.get("AURORA_DIAG_ROOT", "/")
 
@@ -105,6 +106,14 @@ def read_float(path):
 def mode(path):
     try:
         return stat.S_IMODE(os.stat(root(path)).st_mode)
+    except OSError:
+        return None
+
+
+def age(path):
+    """Seconds since the file was last written, or None."""
+    try:
+        return time.time() - os.stat(root(path)).st_mtime
     except OSError:
         return None
 

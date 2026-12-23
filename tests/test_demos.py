@@ -71,40 +71,6 @@ class TestDemos(Base):
         self.assertTrue(r["bitexact"])
         self.assertEqual(demos.gpu_parse("...\nglmark2 Score: 4123\n")["score"], 4123)
 
-    def test_speaker_probe_v2_and_legacy(self):
-        from aurora_diag import audio
-        with mock.patch.object(audio, "speaker_protection", return_value=[
-            {"id": "speaker.speakerguardd-v2.service", "attr": "service", "value": "active"},
-            {"id": "speaker.speakerguardd-v2.graph.result", "attr": "result", "value": "pass"},
-            {"id": "speaker.speakerguardd.service", "attr": "service", "value": "inactive"},
-        ]):
-            lvl, detail = demos.speaker_probe()
-            self.assertEqual(lvl, "ok")
-            self.assertIn("speakerguardd v2 active, graph pass", detail)
-        with mock.patch.object(audio, "speaker_protection", return_value=[
-            {"id": "speaker.speakerguardd-v2.service", "attr": "service", "value": "active"},
-            {"id": "speaker.speakerguardd-v2.graph", "attr": "graph", "value": "unreadable (needs root)"},
-            {"id": "speaker.speakerguardd.service", "attr": "service", "value": "inactive"},
-        ]):
-            lvl, detail = demos.speaker_probe()
-            self.assertEqual(lvl, "warn")
-            self.assertIn("unreadable", detail)
-        with mock.patch.object(audio, "speaker_protection", return_value=[
-            {"id": "speaker.speakerguardd-v2.service", "attr": "service", "value": "failed"},
-            {"id": "speaker.speakerguardd.service", "attr": "service", "value": "inactive"},
-        ]):
-            lvl, detail = demos.speaker_probe()
-            self.assertEqual(lvl, "absent")
-            self.assertIn("failed", detail)
-        with mock.patch.object(audio, "speaker_protection", return_value=[
-            {"id": "speaker.speakerguardd-v2.service", "attr": "service", "value": "inactive"},
-            {"id": "speaker.speakerguardd.service", "attr": "service", "value": "active"},
-            {"id": "speaker.speakerguardd.speaker.Left.t_coil_C", "attr": "t_coil_C", "value": 42.0},
-        ]):
-            lvl, detail = demos.speaker_probe()
-            self.assertEqual(lvl, "ok")
-            self.assertIn("live model readable", detail)
-
 
 class TestWhitePoint(Base):
     def setUp(self):

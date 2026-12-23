@@ -40,7 +40,9 @@ FATAL_LOG_RE = re.compile(
     r"(?:\bKernel panic\b|\bInternal error:|\bUnable to handle kernel|"
     r"\bOops:|\bBUG:|SError Interrupt|\bgeneral protection fault\b|\bkernel BUG at\b)"
 )
-WARN_LOG_RE = re.compile(r"(?:---\s*\[\s*cut here\s*\]\s*---|\bWARNING:\s+CPU:)")
+# "WARNING: file:line at function, CPU#n: ...", on older kernels "WARNING: CPU: n ... at file:line".
+WARN_LOG_RE = re.compile(r"\bWARNING: (?:CPU: \d|.*\bat .+, CPU#\d)")
+CUT_HERE_RE = re.compile(r"---\s*\[\s*cut here\s*\]\s*---")
 
 
 def decode_taint(mask):
@@ -192,7 +194,9 @@ def run(machine, options):
             details["kernel_log"] = {"readable": False}
         else:
             fatals = [ln.strip()[:160] for ln in klog if FATAL_LOG_RE.search(ln)]
-            warns = [ln.strip()[:160] for ln in klog if WARN_LOG_RE.search(ln)]
+            # The line that says where, or only its "cut here" when that is all there is.
+            warns = [ln.strip()[:160] for ln in klog if WARN_LOG_RE.search(ln)] or \
+                    [ln.strip()[:160] for ln in klog if CUT_HERE_RE.search(ln)]
             details["kernel_log"] = {
                 "readable": True,
                 "fatal_count": len(fatals),

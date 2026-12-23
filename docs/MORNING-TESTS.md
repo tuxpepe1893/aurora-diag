@@ -6,10 +6,9 @@ Before each test, note the session id that `set` prints in the log (`aurora-diag
 
 ## 1. Fan override and restore (J616s, M1 Pro; the M2 is fanless and must refuse)
 
-The fans are read only until macsmc-hwmon probes with fan control on. That is an existing driver option, enabled for a test boot only:
+A fan can be set only where its device tree node has `apple,fan-manual-control`; on other Macs with fans `fan set` must refuse and name that property:
 
-    # test boot with macsmc_hwmon.fan_control=1 on the kernel command line, then
-    aurora-diag fan list                         # target_writable: true, fan_control: Y
+    aurora-diag fan list                         # target_writable: true, kernel_lease_s: 120
     aurora-diag fan set 1 3000 --lease 60        # guard unit starts; fan 1 spins to ~3000 rpm
     aurora-diag watch --source hwmon --grep Fan --count 20
     aurora-diag fan auto                         # fans back to the SMC, target 0
@@ -42,7 +41,7 @@ Pass: the keyboard lights, both restores return the original value, and the nigh
 
 ## 4. Refusals (all three, safe at any time)
 
-    aurora-diag --dry-run set /sys/module/macsmc_hwmon/parameters/fan_control Y   # refused: probe time
+    aurora-diag --dry-run set /sys/module/spi_apple_qspi/parameters/read_only N   # refused: boot chain
     aurora-diag --dry-run set thermal.thermal_zone0.mode disabled                 # refused
     aurora-diag set alsa.<card>.Speaker_Volume 100                                # refused: speaker path
 

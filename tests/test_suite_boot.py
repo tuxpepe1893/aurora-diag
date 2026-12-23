@@ -211,6 +211,24 @@ class SuiteBootTest(unittest.TestCase):
         by = {c["name"]: c for c in doc["suites"]["boot"]["checks"]}
         self.assertEqual(by["boot.selinux"]["level"], "skip")
 
+    def test_kernel_warning_is_reported_with_its_place(self):
+        cut = "[   12.1] ------------[ cut here ]------------\n"
+        for log, count, text in (
+            (cut + "[   12.1] WARNING: drivers/a/b.c:42 at b_probe+0x1c/0x40 [b], CPU#3: kworker/3:1/77\n", 1, "b.c:42 at b_probe"),
+            (cut + "[   12.1] WARNING: at b_probe+0x1c/0x40, CPU#3: kworker/3:1/77\n", 1, "at b_probe"),
+            (cut + "[   12.1] WARNING: CPU: 3 PID: 77 at drivers/a/b.c:42 b_probe+0x1c/0x40\n", 1, "b.c:42 b_probe"),
+            (cut + cut, 2, "cut here"),
+            ("WARNING: this driver is experimental\n", 0, "0 kernel oops"),
+        ):
+            red = privacy.Redactor([], [], [], [], uuids=True)
+            with self.subTest(log=log), \
+                 mock.patch.object(suite, "run_cmd", side_effect=self._mock_cmd(dmesg_out=log)):
+                doc = suite.run_suites(Machine(), names=["boot"], redactor=red)["suites"]["boot"]
+            row = next(c for c in doc["checks"] if c["name"] == "boot.oops")
+            self.assertEqual(row["level"], "warn" if count else "pass")
+            self.assertEqual(doc["details"]["kernel_log"]["warn_count"], count)
+            self.assertIn(text, row["reason"])
+
     def test_redaction_strips_serial_and_write_outputs_0600(self):
         m = Machine()
         red = privacy.Redactor(["alice"], ["secret-host"], ["C02TESTSERIAL99"], ["HomeWiFi"], uuids=True)

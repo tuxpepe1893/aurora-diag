@@ -31,7 +31,7 @@ from textual.screen import ModalScreen, Screen
 from textual.widgets import (DataTable, Footer, Header, Input, Label, RichLog, Sparkline, Static,
                              TabbedContent, TabPane)
 
-from . import ane, control, dashboard, fans, log, sections, subsystems
+from . import ane, control, dashboard, fans, log, sections, services, subsystems
 
 LEVEL_STYLE = {"ok": "bold green", "pass": "bold green", "warn": "bold dark_orange", "fail": "bold red",
                "off": "dim", "skip": "dim", "absent": "dim", "active": "bold green", "failed": "bold red"}
@@ -54,6 +54,11 @@ def fmt(v, unit=None, width=70, precision=None):
     return s + ((" " + unit) if unit else "")
 
 
+def same(a, b):
+    """Whether two cells look alike. Rich compares two texts without their style."""
+    return a == b and getattr(a, "style", None) == getattr(b, "style", None)
+
+
 def fill(t, rows):
     """Refresh a table without moving the view.
 
@@ -67,7 +72,7 @@ def fill(t, rows):
         for y, r in enumerate(rows):
             for x, v in enumerate(r):
                 c = Coordinate(y, x)
-                if t.get_cell_at(c) != v:
+                if not same(t.get_cell_at(c), v):
                     t.update_cell_at(c, v)
         return
     sx, sy, row = t.scroll_x, t.scroll_y, t.cursor_row
@@ -82,7 +87,7 @@ def fill(t, rows):
         else:
             for x, v in enumerate(r):
                 c = Coordinate(y, x)
-                if t.get_cell_at(c) != v:
+                if not same(t.get_cell_at(c), v):
                     t.update_cell_at(c, v)
     if rows:
         try:
@@ -820,8 +825,8 @@ class Dash(App):
     def render_fans(self):
         fl = self.data.get("fans") or []
         self.query_one("#fan-note", Static).update(
-            "Fan speeds change with `aurora-diag fan set N RPM` (guarded, journalled, auto-restored) once the "
-            "kernel allows it (macsmc_hwmon fan_control). Writes from here: select a fan target on Sensors and press e."
+            "Fan speeds change with `aurora-diag fan set N RPM` (guarded, journalled, auto-restored) on "
+            "fans marked writable. Writes from here: select a fan target on Sensors and press e."
             if fl else "No fans: this machine is fanless.")
         fill(self.query_one("#t-fans", DataTable),
              [(f["label"], fmt(f["rpm"], "rpm"), fmt(f["target"]), fmt(f["min"]), fmt(f["max"]),
@@ -935,13 +940,8 @@ class Dash(App):
         rows.append((chip("ok" if t.get("sep_state_files") else "warn", "sep"), "SEP host state files", str(len(t.get("sep_state_files") or []))))
         rows.append((chip("ok" if t.get("pam_fprintd_in") else "off", "pam"), "pam_fprintd in", ", ".join(t.get("pam_fprintd_in") or []) or "none"))
         sg = sv.get("speakerguardd") or {}
-        if sg.get("v2") in ("active", "failed"):
-            v2ok = sg["v2"] == "active" and sg.get("v2_graph") in (None, "pass")
-            rows.append((chip("ok" if v2ok else ("fail" if sg["v2"] == "failed" else "warn"), "speakers"), "speakerguardd v2",
-                         "%s · graph %s · amps %s" % (sg["v2"], sg.get("v2_graph") or "-", sg.get("v2_amps") or "-")))
-        else:
-            rows.append((chip("ok" if sg.get("service") == "active" else "warn", "speakers"), "speakerguardd",
-                         "armed %s · governor %s · hottest coil %s °C" % (sg.get("armed"), sg.get("governor"), fmt(sg.get("hottest_coil_C")))))
+        lvl, det = services.speaker_verdict(sg)
+        rows.append((chip(lvl, "speakers"), "speaker protection", det))
         fill(self.query_one("#t-services", DataTable), rows)
 
     def render_log(self):

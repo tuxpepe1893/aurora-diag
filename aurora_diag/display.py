@@ -1,15 +1,10 @@
 # SPDX-License-Identifier: MIT
 """Display bits: the notch, brightness, connector reprobe, Mutter power save.
 
-The notch: appledrm reads show_notch when the DCP probes and keeps the
-notch height it decided then (dcp->notch_height feeds the mode list and the
-swap offsets). Writing /sys/module/appledrm/parameters/show_notch at runtime
-therefore changes nothing until the next probe, which in practice is the
-next boot: unbinding a DCP is not an option (both DCPs are components of
-one DRM device, and the DCP must be left running by the boot loader to
-probe). `display notch` writes the parameter, asks DRM to reprobe the
-connector and then reports whether the mode list actually changed, so the
-log says plainly whether it took effect live.
+The notch: appledrm starts with the boot loader's choice
+(/chosen/aurora,show-notch) and offers the setting as the "notch" file of the
+built-in panel's connector, which takes effect at once. The file is there
+only on panels with notch rows.
 """
 
 import math
@@ -20,7 +15,7 @@ import subprocess
 
 from . import control, edid, log, sysfs
 
-NOTCH_PARAM = "/sys/module/appledrm/parameters/show_notch"
+NO_NOTCH_FILE = "the built-in panel has no notch setting that can be changed at run time"
 
 
 def connectors():
@@ -137,29 +132,18 @@ def reprobe(name):
 
 def notch_status():
     c = internal()
-    return {"param": sysfs.read(NOTCH_PARAM), "param_writable": sysfs.writable(NOTCH_PARAM),
-            "connector": c["name"] if c else None, "modes": c["modes"][:3] if c else [],
-            "live": False,
-            "note": "appledrm latches show_notch at DCP probe: a change takes effect at the next boot"}
+    path = "/sys/class/drm/%s/notch" % c["name"] if c else None
+    state = sysfs.read(path) if path else None
+    return {"connector": c["name"] if c else None, "path": path if state else None, "notch": state,
+            "modes": c["modes"][:3] if c else [],
+            "note": "`aurora-diag set %s shown` (or hidden) changes it at once" % path if state else NO_NOTCH_FILE}
 
 
-def set_notch(machine, on, allow_unknown=False):
-    before = internal()
-    res = control.apply_sysfs(NOTCH_PARAM, "Y" if on else "N", machine, allow_unknown)
-    if before:
-        try:
-            reprobe(before["name"])
-        except (OSError, control.Refused) as e:
-            res["reprobe_error"] = str(e)
-    after = internal()
-    live = bool(before and after and before["modes"][:1] != after["modes"][:1])
-    res.update({"modes_before": before["modes"][:1] if before else [],
-                "modes_after": after["modes"][:1] if after else [], "live": live})
-    if not live:
-        res["note"] = ("no live effect: appledrm decides the notch at DCP probe, so this applies from "
-                       "the next boot (or pass appledrm.show_notch=%d on the kernel command line)" % (1 if on else 0))
-    log.event("notch", on=on, live=live)
-    return res
+def refuse_notch(state):
+    """`display notch on|off` wrote a module parameter that is gone."""
+    path = notch_status()["path"]
+    raise control.Refused("`display notch %s` is replaced by `aurora-diag set %s %s`" % (
+        state, path, "shown" if state == "on" else "hidden") if path else NO_NOTCH_FILE)
 
 
 def brightness_path():

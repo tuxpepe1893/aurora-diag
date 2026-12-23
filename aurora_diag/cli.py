@@ -104,11 +104,12 @@ def summary(readings, machine):
         out["backlight"] = bl[0]["value"]
     sg = [r for r in readings if r["cat"] == "speaker"]
     if sg:
-        coils = [r["value"] for r in sg if r["attr"] in ("t_coil_C", "ff_coil_C", "vi_coil_C") and isinstance(r["value"], float)]
+        coils = [r["value"] for r in sg if r["attr"] == "t_coil_C" and isinstance(r["value"], (int, float))]
         out["speaker_protection"] = {
             "speakerguardd_v2": by.get("speaker.speakerguardd-v2.service", {}).get("value"),
             "speakerguardd_v2_graph": by.get("speaker.speakerguardd-v2.graph.result", {}).get("value"),
             "speakerguardd": by.get("speaker.speakerguardd.service", {}).get("value"),
+            "speakerguardd_k114": by.get("speaker.speakerguardd-k114.service", {}).get("value"),
             "speakersafetyd": by.get("speaker.speakersafetyd.service", {}).get("value"),
             "armed": by.get("speaker.speakerguardd.armed", {}).get("value"),
             "hottest_coil_C": max(coils) if coils else None,
@@ -239,7 +240,7 @@ def cmd_fan(args, m):
     if args.fan_cmd == "list" or args.fan_cmd is None:
         fl = fans.fans()
         name, t = fans.hottest()
-        d = {"fans": fl, "fan_control": fans.fan_control_param(), "hottest_die": [name, t],
+        d = {"fans": fl, "kernel_lease_s": fans.kernel_lease(), "hottest_die": [name, t],
              "guard": fans.guard_active(), "lease": fans.read_lease()}
         report(args, d)
     elif args.fan_cmd == "set":
@@ -273,10 +274,9 @@ def cmd_display(args, m):
                       "notch": display.notch_status(),
                       "backlight": display.brightness_path()})
     elif c == "notch":
-        if args.state == "status":
-            report(args, display.notch_status())
-        else:
-            report(args, display.set_notch(m, args.state == "on", args.allow_unknown))
+        if args.state != "status":
+            display.refuse_notch(args.state)
+        report(args, display.notch_status())
     elif c == "brightness":
         report(args, display.set_brightness(m, args.value, args.allow_unknown))
     elif c == "reprobe":
@@ -762,12 +762,16 @@ def cmd_screenshot(args, m):
         from . import dashboard, tui_textual
     except ImportError as e:
         raise control.Refused("screenshots need Textual (python3-textual): %s" % e)
+    from . import report as rp
     cap = dashboard.load(args.snapshot)
+    prefix = args.prefix or args.host
     if not args.no_redact:
         cap = dashboard.redact(cap, args.host)
+        # Named after the board, like a report: the file names carry no host name either.
+        prefix = prefix or rp._safe_name_part((cap.get("machine") or {}).get("board"), default="capture")
     elif args.host:
         cap["host"] = args.host
-    files = tui_textual.screenshots(cap, args.output, args.prefix or cap.get("host", "capture"),
+    files = tui_textual.screenshots(cap, args.output, prefix or cap.get("host", "capture"),
                                     args.tab.split(",") if args.tab else None,
                                     "textual-light" if args.light else "textual-dark", args.png)
     log.event("screenshot", files=files)
@@ -930,7 +934,7 @@ def parser():
     x = fs.add_parser("set")
     x.add_argument("fan", type=int)
     x.add_argument("rpm", type=int, help="0 hands the fan back to the SMC")
-    x.add_argument("--lease", type=int, default=fans.DEFAULT_LEASE, help="seconds before the guard hands the fan back (default 600)")
+    x.add_argument("--lease", type=int, default=fans.DEFAULT_LEASE, help="seconds before the guard hands the fan back (default 600; the kernel does it after macsmc_hwmon.fan_lease_s, 120 by default)")
     x.add_argument("--max-temp", type=float, default=fans.DEFAULT_MAX_TEMP, help="die temperature at which the guard hands every fan back (default 90, max 100)")
     x.add_argument("--hold", action="store_true")
     x = fs.add_parser("auto")
@@ -949,9 +953,10 @@ def parser():
     d = sub.add_parser("display", help="notch, brightness, connector reprobe, Mutter power save")
     ds = d.add_subparsers(dest="d_cmd")
     ds.add_parser("status")
-    x = ds.add_parser("notch")
-    x.add_argument("state", choices=["on", "off", "status"])
-    x.add_argument("--hold", action="store_true")
+    x = ds.add_parser("notch", help="whether the notch rows are in use, and how to change it")
+    # on, off and --hold are only parsed to name the command that replaced them.
+    x.add_argument("state", nargs="?", choices=["status", "on", "off"], default="status")
+    x.add_argument("--hold", action="store_true", help=argparse.SUPPRESS)
     x = ds.add_parser("brightness")
     x.add_argument("value", help="absolute or N%%")
     x.add_argument("--hold", action="store_true")
@@ -1035,12 +1040,12 @@ def parser():
     x = sub.add_parser("screenshot", help="render dashboard tabs of a capture to SVG (and PNG with --png)")
     x.add_argument("snapshot", help="a capture from `tui --dump FILE`")
     x.add_argument("-o", "--output", default=".", help="directory (default .)")
-    x.add_argument("--prefix", help="file name prefix (default: the capture's host)")
-    x.add_argument("--host", help="show this name instead of the capture's hostname")
+    x.add_argument("--prefix", help="file name prefix (default: --host, else the board; with --no-redact the capture's host)")
+    x.add_argument("--host", help="show this name instead of the capture's hostname (default: <host>)")
     x.add_argument("--tab", help="comma list of tabs (overview,sensors,clocks,fans,gpu,ane,compare,subsys,services,coverage,log) "
                    "and drill-downs (show-cpu, show-health, show-audio, ...)")
     x.add_argument("--light", action="store_true", help="light theme")
-    x.add_argument("--no-redact", action="store_true", help="keep Wi-Fi names, MAC addresses and the host name (redacted by default)")
+    x.add_argument("--no-redact", action="store_true", help="keep Wi-Fi names, MAC addresses, login names and the host name (redacted by default)")
     x.add_argument("--png", action="store_true", help="also write PNGs (rsvg-convert, cairosvg, or qlmanage+sips on macOS)")
     x = sub.add_parser("tui", help="interactive dashboard for humans")
     x.add_argument("--snapshot", help="show a saved `list --json` capture instead of this machine (read only)")

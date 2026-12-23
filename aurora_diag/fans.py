@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 """Fan control with a watchdog that always hands the fans back to the SMC.
 
-The kernel side (macsmc-hwmon) makes fanN_target writable only when the
-driver probed with fan_control=1. Writing a speed puts the fan in manual
-mode; writing 0 drops the request and the fan goes back to the firmware
-(and, with thermal cooling devices on the fan, never below what the zones
-ask for). The kernel also hands every fan back on suspend, shutdown and
-unbind.
+The kernel side (macsmc-hwmon) makes fanN_target writable only on fans whose
+device tree node has apple,fan-manual-control. Writing a speed puts the fan
+in manual mode; writing 0 hands it back to the firmware. The kernel also
+hands every fan back on suspend, shutdown and unbind, and fan_lease_s
+seconds (120 by default) after the last write. This module writes a speed
+once, so a longer lease here does not outlast the kernel's.
 
 What this module adds is a userspace dead-man switch. Every manual speed is
 covered by a guard process that writes 0 back to every fan the tool set
@@ -62,8 +62,11 @@ def fans():
     return out
 
 
-def fan_control_param():
-    return sysfs.read("/sys/module/macsmc_hwmon/parameters/fan_control")
+def kernel_lease():
+    """Seconds after which macsmc-hwmon hands a fan back by itself (the
+    driver clamps the parameter to 10..3600), None when it has no lease."""
+    s = sysfs.read_int("/sys/module/macsmc_hwmon/parameters/fan_lease_s")
+    return None if s is None else min(max(s, 10), 3600)
 
 
 def _finite_number(value):
@@ -183,10 +186,12 @@ def set_fan(machine, index, rpm, lease=DEFAULT_LEASE, max_temp=DEFAULT_MAX_TEMP,
     if fan is None:
         raise control.Refused("no fan %d (have %s)" % (index, ", ".join(str(f["fan"]) for f in fl)))
     if not fan["target_writable"]:
+        # Kernels from before 20 November 2026, and mainline, have fan_control.
+        param = sysfs.exists("/sys/module/macsmc_hwmon/parameters/fan_control")
         raise control.Refused(
-            "fan%d_target is read-only: macsmc_hwmon.fan_control=%s. Manual fan control needs the "
-            "driver probed with macsmc_hwmon.fan_control=1 (boot parameter; it taints the kernel)"
-            % (index, fan_control_param()))
+            "fan%d_target is read-only: this kernel allows a manual speed only on fans whose device tree "
+            "node has apple,fan-manual-control%s" % (index, ", or when macsmc-hwmon starts with fan_control=1"
+                                                     if param else ". No boot parameter changes that"))
     max_temp = _finite_number(max_temp)
     if max_temp is None:
         raise control.Refused("invalid max_temp: must be a finite number")
@@ -221,6 +226,11 @@ def set_fan(machine, index, rpm, lease=DEFAULT_LEASE, max_temp=DEFAULT_MAX_TEMP,
         except Exception:
             auto(reason="guard failed to start")
             raise
+    kernel = kernel_lease()
+    if rpm != 0 and kernel is not None and kernel < lease:
+        res["kernel_lease_s"] = kernel
+        res["note"] = ("the kernel hands fan %d back to the SMC %d s after this write, before the %g s lease ends. "
+                       "Set the speed again before then to keep it" % (index, kernel, lease))
     log.event("fan_set", fan=index, rpm=rpm, lease=lease, max_temp=max_temp)
     return res
 

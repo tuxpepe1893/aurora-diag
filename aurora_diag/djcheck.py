@@ -7,9 +7,9 @@ PASS/FAIL table and writes a redacted report the user can post.
 Everything here only reads. It changes no setting, starts or stops no unit
 and writes only the report files (in the invoking user's home, or --out).
 The one exception is the optional listening step at the very end: it plays
-a short test tone through the normal PipeWire output, and only after the
-user answers y at the prompt. It never touches the speaker protection or
-the volume.
+a short test tone through the normal PipeWire output, and only while a
+daemon protects the speakers and after the user answers y at the prompt. It
+never touches the speaker protection or the volume.
 
 Works on Fedora, Arch Linux ARM and NixOS (systemd, journalctl and either
 rpm, pacman or nix-store). Run it as root (sudo): the kernel log, the ADT
@@ -33,13 +33,15 @@ import threading
 import time
 import wave
 
-from . import __version__, privacy
+from . import __version__, privacy, services
 
 PASS, FAIL, WARN, INFO, SKIP = "PASS", "FAIL", "WARN", "INFO", "SKIP"
 ORDER = {FAIL: 0, WARN: 1, PASS: 2, INFO: 3, SKIP: 4}
 MIN_KERNEL_RELEASE = 27  # kernel-aurora / linux-aurora 7.3.0-27: MCA buffer bound again
-LEGACY = ("speakersafetyd.service", "speakerguardd.service")
+MIN_LINUX_AURORA = "7.3.0.aurora1-%d" % MIN_KERNEL_RELEASE  # the same build, as pacman names it
+LEGACY = ("speakersafetyd.service", "speakerguardd.service", "speakerguardd-k114.service")
 V2 = "speakerguardd-v2.service"
+GATES = ("/usr/libexec/speakerguardd-v2/speakerguardd-gate", "/usr/lib/speakerguardd-v2/speakerguardd-gate")  # Fedora, Arch
 DAEMON_ERRORS = re.compile(r"panick|Panic!|hw_params|Out of memory|ENOMEM|Invalid sample rate|EPERM|"
                            r"Operation not permitted", re.I)
 BOOTS = 8                 # earlier boots whose speaker journals go into the report
@@ -95,6 +97,13 @@ def unit_state(unit):
     return s
 
 
+def gate_path():
+    """speakerguardd-gate as the unit names it, or where the packages put it: a
+    masked unit names nothing. None when it is not there."""
+    m = re.search(r"path=(\S+/speakerguardd-gate) ", unit_show(V2, "ExecCondition").get("ExecCondition", ""))
+    return next((p for p in ((m[1],) if m else ()) + GATES if os.access(p, os.X_OK)), None)
+
+
 # -- redaction: shared with `report` (privacy.py) -------------------------------
 
 Redactor = privacy.Redactor
@@ -114,6 +123,11 @@ def distro():
     kind = "nixos" if "nixos" in ids else "arch" if "arch" in ids or "archarm" in ids else \
         "fedora" if "fedora" in ids or shutil.which("rpm") else "unknown"
     return kind, osr.get("PRETTY_NAME") or osr.get("NAME") or "?"
+
+
+def version_key(v):
+    """The numbers in a package version, in order, to compare two of them."""
+    return [int(n) for n in re.findall(r"\d+", v)]
 
 
 class Packages:
@@ -262,20 +276,19 @@ class Check:
             if newest:
                 self.row(g, "kernel-aurora installed", INFO, newest)
         elif self.kind == "arch":
+            label = "linux-aurora >= %s" % MIN_LINUX_AURORA
             v = self.pk.version("linux-aurora")
-            m = re.search(r"-(\d+)(?:\.\d+)?$", v or "")
             owner = out(["pacman", "-Qoq", "/usr/lib/modules/%s" % rel])
-            if not v or not m:
-                self.row(g, "linux-aurora >= -%d" % MIN_KERNEL_RELEASE, WARN, "linux-aurora not installed, running %s" % rel)
+            if not v:
+                self.row(g, label, WARN, "linux-aurora not installed, running %s" % rel)
             elif owner.splitlines()[:1] != ["linux-aurora"]:
-                self.row(g, "linux-aurora >= -%d" % MIN_KERNEL_RELEASE, WARN,
-                         "running %s is not from linux-aurora (%s)" % (rel, owner or "no owner"))
+                self.row(g, label, WARN, "running %s is not from linux-aurora (%s)" % (rel, owner or "no owner"))
             else:
-                n = int(m.group(1))
                 it = self.pk.install_time("linux-aurora")
                 pending = it and bt and it > bt
-                st = FAIL if n < MIN_KERNEL_RELEASE else WARN if pending else PASS
-                self.row(g, "linux-aurora >= -%d" % MIN_KERNEL_RELEASE, st,
+                # Not the release alone: Omarchy numbers its own builds 7.3.0.aurora18-2.
+                st = FAIL if version_key(v) < version_key(MIN_LINUX_AURORA) else WARN if pending else PASS
+                self.row(g, label, st,
                          "linux-aurora %s, running %s" % (v, rel) + (": installed after this boot, reboot" if pending else ""))
         elif self.kind == "nixos":
             booted = os.path.realpath("/run/booted-system/kernel")
@@ -324,17 +337,15 @@ class Check:
         self.facts["units"] = st
         owner = active[0] if active else (s["wants"][0] if s["wants"] else None)
         self.facts["owner"] = owner
-        label = "protection daemon active"
+        lvl, why = services.speaker_verdict(services.speakerguardd())
+        status = {"ok": PASS, "warn": WARN}.get(lvl, FAIL)
+        # Two rules of this check alone: it looks for the published fix, so a
+        # daemon must run, and it should be v2.
         if not active:
-            self.row(g, label, FAIL, "none of %s is running (udev wants: %s)" % (
-                ", ".join((V2,) + LEGACY), " ".join(s["wants"]) or "nothing"))
-        elif len(active) > 1:
-            self.row(g, label, WARN, "multiple speaker protection daemons active: %s" % ", ".join(active))
-        elif owner == V2:
-            self.row(g, label, PASS, "%s (%s)" % (owner, st[owner].get("SubState")))
-        else:
-            self.row(g, label, WARN, "%s (%s; legacy speaker protection — "
-                     "the published default is speakerguardd v2)" % (owner, st[owner].get("SubState")))
+            status, why = FAIL, "%s (udev wants: %s)" % (why, " ".join(s["wants"]) or "nothing")
+        elif active[0] in LEGACY and status == PASS:
+            status, why = WARN, why + " (legacy speaker protection — the published default is speakerguardd v2)"
+        self.row(g, "protection daemon active", status, why)
         owner_log = ""
         if owner:
             r = st[owner].get("NRestarts", "?")
@@ -373,7 +384,7 @@ class Check:
         else:
             ok = "Speaker volumes unlocked" in last
             self.row(g, "speaker unlock on", PASS if ok else FAIL,
-                     (last.split(": ", 1)[-1] if last else "no unlock line: the kernel holds the speakers at the floor"))
+                     (last.split(": ", 1)[-1] if last else "no unlock line in this boot's kernel log"))
         self.avc(g)
         f = out(["systemctl", "--failed", "--no-legend", "--plain"])
         failed = [line.split()[0] for line in f.splitlines() if line.strip()]
@@ -437,12 +448,12 @@ class Check:
             self.row(g, "tuning bundle", INFO, "none installed (no /lib/firmware/vendor/apple/audio-tuning)")
         v2 = [p for p in ("speakerguardd-v2", "speakerguardd-v2-selinux", "aurora-speaker-upgrade") if self.pk.version(p)]
         self.row(g, "v2 packages", INFO, ", ".join("%s %s" % (p, self.pk.version(p)) for p in v2) or "none installed")
-        gate = "/usr/libexec/speakerguardd-v2/speakerguardd-gate"
-        if os.access(gate, os.X_OK):
+        gate = gate_path()
+        if gate:
             rc, o = run([gate, "explain", "--wait", "5"], 60)
             self.row(g, "speakerguardd-gate", INFO, o.strip().splitlines()[-1] if o.strip() else "rc %d" % rc)
         else:
-            self.row(g, "speakerguardd-gate", INFO, "not installed")
+            self.row(g, "speakerguardd-gate", INFO, "not found")
         self.state_dirs(g)
         self.pipewire(g)
         self.journals(g)
@@ -780,6 +791,14 @@ def ask(prompt, tty):
     return line.strip()
 
 
+def tone_refusal():
+    """Why the test tone must not play now, or None. It may only while one
+    daemon is known to hold the speakers, and v2 only with a passing graph."""
+    sg = services.speakerguardd()
+    level, why = services.speaker_verdict(sg)
+    return None if level == "ok" and (sg["v2"] != "active" or sg["v2_graph"] == "pass") else why
+
+
 def listening(chk, tty):
     g = "Listening (manual)"
     if tty is None:
@@ -788,6 +807,15 @@ def listening(chk, tty):
     u = chk.user
     if not u or not u["session"]:
         chk.row(g, "listening step", SKIP, "no desktop PipeWire session")
+        return
+
+    def refused():
+        why = tone_refusal()
+        if why:
+            tty.write("\nNo listening test, nothing is played: %s\n" % why)
+            chk.row(g, "listening step", SKIP, "nothing played: " + why)
+        return why
+    if refused():
         return
     tty.write("\n=== The one manual step: listen for buzz or crackle ===\n"
               "This plays a 16 s test tone (1 kHz, 200 Hz, then a sweep) through your normal output, three times.\n"
@@ -803,6 +831,8 @@ def listening(chk, tty):
     if a.lower() not in ("y", "yes"):
         chk.row(g, "listening step", SKIP, "skipped by the user")
         return
+    if refused():  # the answer can come minutes later
+        return
     d = tempfile.mkdtemp(prefix="dj-check-tone-")
     os.chmod(d, 0o755)
     f = os.path.join(d, "tone.wav")
@@ -816,6 +846,10 @@ def listening(chk, tty):
     t = threading.Thread(target=watch, daemon=True)
     t.start()
     for i in range(3):
+        why = tone_refusal() if i else None
+        if why:
+            chk.row(g, "test tone", WARN, "stopped after %d of 3: %s" % (i, why))
+            break
         rc, o = run(["pw-play", f], 40, user=u)
         if rc != 0:
             chk.row(g, "test tone", WARN, "pw-play failed: %s" % o.strip()[-200:])

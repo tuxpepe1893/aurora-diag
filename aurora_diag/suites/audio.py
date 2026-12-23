@@ -26,18 +26,6 @@ def _alsa_cards():
     return cards, pcms
 
 
-def _has_speaker_dt():
-    for base in ("/sys/firmware/devicetree/base", "/proc/device-tree"):
-        if not sysfs.isdir(base):
-            continue
-        for entry in sysfs.listdir(base):
-            if entry == "sound" or entry.startswith("sound@"):
-                compat = " ".join(sysfs.dt_strings(base + "/" + entry + "/compatible"))
-                if "apple,macaudio" in compat:
-                    return True
-    return False
-
-
 def _has_jack_pcm(cards, pcms):
     for p in pcms:
         if re.search(r"\b(jack|headphone|headphones|cs42l8[34]|analog)\b", p, re.I):
@@ -51,20 +39,6 @@ def _has_jack_pcm(cards, pcms):
         name = sysfs.read("/sys/class/input/%s/device/name" % ev) or ""
         if re.search(r"\b(headphone|headset)\b.*\bjack\b|\bjack\b.*\bheadphone", name, re.I):
             return name
-    return None
-
-
-def _has_internal_speaker_pcm(cards, pcms):
-    for p in pcms:
-        if re.search(r"\b(speakers?|tas\d+|sn012776|ssm\d+|macaudio)\b", p, re.I) and "playback" in p.lower():
-            return p
-    return None
-
-
-def _find_unit(units, name):
-    for u in units or []:
-        if u.get("unit") == name:
-            return u
     return None
 
 
@@ -101,75 +75,17 @@ def run(machine, options):
         checks.append(suite.row("audio.cards", "fail", cards_error, cell="speakers"))
 
     sg, sgerr = timed(services.speakerguardd, timeout)
-    units, _ = timed(services.system_units, timeout)
     if sgerr or sg is None:
         checks.append(suite.row("audio.speakerguardd_v2", "fail", "speakerguardd probe " + (sgerr or "failed"), cell="speakers"))
         sg = {}
         cells["speakers"] = suite.cell("fail", "broken", "speakerguardd probe failed", passive=True)
     else:
-        details["speakerguardd"] = {
-            "v2": sg.get("v2"),
-            "v2_graph": sg.get("v2_graph"),
-            "v2_amps": sg.get("v2_amps"),
-            "speakersafetyd": sg.get("speakersafetyd"),
-        }
-        v2 = sg.get("v2")
-        v2_graph = sg.get("v2_graph")
-        legacy = sg.get("speakersafetyd")
-        v2_unit = _find_unit(units, "speakerguardd-v2.service")
-        has_spk = bool(_has_internal_speaker_pcm(cards, pcms) or _has_speaker_dt())
-
-        if legacy == "active":
-            checks.append(suite.row(
-                "audio.speakerguardd_v2", "fail",
-                "legacy speakersafetyd is active; speakerguardd v2 is required",
-                cell="speakers",
-            ))
-            cells["speakers"] = suite.cell("fail", "broken", "legacy speakersafetyd active", passive=True)
-        elif v2 == "active":
-            if v2_graph in (None, "pass"):
-                graph_desc = v2_graph or "state unreadable (non-root)"
-                checks.append(suite.row(
-                    "audio.speakerguardd_v2", "pass",
-                    "speakerguardd-v2 active (graph=%s, amps=%s)" % (graph_desc, sg.get("v2_amps") or "-"),
-                    cell="speakers",
-                ))
-                cells["speakers"] = suite.cell(
-                    "pass", "partial",
-                    "speakerguardd-v2 active (graph=%s; read-only, no playback)" % graph_desc,
-                    passive=True,
-                )
-            else:
-                checks.append(suite.row(
-                    "audio.speakerguardd_v2", "warn",
-                    "speakerguardd-v2 active but graph=%s" % v2_graph,
-                    cell="speakers",
-                ))
-                cells["speakers"] = suite.cell("warn", "partial", "speakerguardd-v2 graph=%s" % v2_graph, passive=True)
-        elif v2 == "failed":
-            checks.append(suite.row("audio.speakerguardd_v2", "fail", "speakerguardd-v2.service failed", cell="speakers"))
-            cells["speakers"] = suite.cell("fail", "broken", "speakerguardd-v2 failed", passive=True)
-        elif v2_unit and v2_unit.get("result") == "exec-condition":
-            checks.append(suite.row(
-                "audio.speakerguardd_v2", "pass",
-                "speakerguardd-v2 skipped by ExecCondition (no protected speaker amps)",
-                cell="speakers",
-            ))
-            cells["speakers"] = suite.cell("pass", "partial", "no protected speaker amps (ExecCondition)", passive=True)
-        elif not has_spk:
-            checks.append(suite.row(
-                "audio.speakerguardd_v2", "skip",
-                "speakerguardd-v2 %s (no internal speaker PCM detected)" % (v2 or "absent"),
-                cell="speakers",
-            ))
-            cells["speakers"] = suite.cell("skip", "untested", "no internal speaker PCM detected", passive=True)
-        else:
-            checks.append(suite.row(
-                "audio.speakerguardd_v2", "fail",
-                "speakerguardd-v2 is %s while internal speaker hardware is present" % (v2 or "absent"),
-                cell="speakers",
-            ))
-            cells["speakers"] = suite.cell("fail", "broken", "speakerguardd-v2 %s" % (v2 or "absent"), passive=True)
+        details["speakerguardd"] = sg
+        lvl, why = services.speaker_verdict(sg)
+        lvl, state = {"ok": ("pass", "partial"), "warn": ("warn", "partial"),
+                      "fail": ("fail", "broken"), "off": ("skip", "untested")}[lvl]
+        checks.append(suite.row("audio.speakerguardd_v2", lvl, why, cell="speakers"))
+        cells["speakers"] = suite.cell(lvl, state, why, passive=True)
 
     # A healthy guard cannot establish speaker readiness without an ALSA card.
     if cards_error and cells["speakers"]["status"] != "fail":
@@ -216,10 +132,10 @@ def run(machine, options):
             "--audible refused without --owner-allow-audible (no sound played)",
             cell="speakers",
         ))
-    elif sg.get("speakersafetyd") == "active" or sg.get("v2") != "active" or sg.get("v2_graph") != "pass":
+    elif cells["speakers"]["status"] != "pass" or sg.get("v2") != "active" or sg.get("v2_graph") != "pass":
         checks.append(suite.row(
             "audio.playback", "fail",
-            "audible playback refused: requires active speakerguardd-v2 with a passing graph and no active speakersafetyd",
+            "audible playback refused: requires active speakerguardd-v2 with a passing graph, and no warning about the speakers",
             cell="speakers",
         ))
     else:

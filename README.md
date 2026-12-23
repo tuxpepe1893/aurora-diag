@@ -126,7 +126,7 @@ The first tile on the overview is **Demos**: one place to see and start every de
 | --- | --- | --- |
 | motion | live | a spirit level and a tilting laptop from gravity, a compass from the integrated gyro z rate, rotation-rate bars, lid angle, ambient light and colour temperature (`z` re-zeroes) |
 | whitepoint | live | ambient lux and colour temperature, the white point GNOME or KWin chose and applies (night light composed in), whether adaptation is on, available and active, the model's expected value, neutral/applied/model swatches from the blackbody factors with the numbers, a history of ambient vs applied K; `t` (or `demo whitepoint --set on/off`) flips the opt-in setting |
-| speakers | live | speakerguardd's model per speaker, live, read only |
+| speakers | live | what protects the speakers, with v2's graph and sessions, or speakerguardd 0.1's model per speaker while it runs; read only |
 | ave, avd | quick run | hardware encode (avebench, 1080p H.264) and decode (avd-bench, bit-exact against software) with the fps next to the macOS number on the same machine |
 | ane | quick run | MobileNetV1 on the Neural Engine and the CPU (aurora-try classify) |
 | gpu, vkcube | quick run, app | glmark2 off-screen score; the Vulkan cube in a window |
@@ -179,7 +179,7 @@ Everything is grouped into thirteen categories (`sections.py`). Each one lists i
 | radio | Wi-Fi (driver, firmware, bus, SSID, band including 6 GHz, channel width, signal, bitrates, power save, regulatory domain, cached scan results), Bluetooth (driver, powered, HCI version, paired and connected devices), rfkill and any other radio |
 | storage | NVMe model, firmware, namespaces, temperature and SMART (spare, wear, data written, power cycles, unsafe shutdowns, media errors; serial numbers left out), block devices, file systems |
 | power | power meters largest first, every power supply attribute (battery health, cycles, charge limits), external power |
-| audio | speakerguardd's model per speaker (coil and magnet temperature, power, measured V, reduction), the reference model, amplifier die temperatures, ALSA cards, speaker path controls (read only), the default output's volume and mute |
+| audio | what protects the speakers, speakerguardd 0.1's model per speaker (coil and magnet temperature, power, measured V, reduction), amplifier die temperatures, ALSA cards, speaker path controls (read only), the default output's volume and mute |
 | engines | ANE, AVE, AVD, ISP, SEP, AOP, PMP, DCP, GPU, SMC, MTP, ANS: DT nodes, driver, firmware (DT, log, /chosen), class devices and /dev nodes, v4l2 nodes, ANE counters, Touch ID state, AOP services |
 | sensors | every IIO channel (ambient light and colour temperature, lid angle), accelerometer and gyroscope (or exactly why not), lid switch and jack state (EVIOCGSW), power button, hwmon channel counts |
 | system | kernel, uptime, boot log errors, suspend statistics, PCIe link speeds, USB devices, Type-C ports and partners, USB4 |
@@ -198,7 +198,7 @@ The raw sources behind them:
 | OpenGL, GLES | desktop GL core and compatibility and GLES through EGL with no display (surfaceless, then GBM): vendor, renderer, version, profile, GLSL version, every extension, key limits, and whether the path is native, Zink or llvmpipe. `eglinfo -B` and `glxinfo -B` are added when present |
 | compliance | Vulkan conformance version and the features the spec makes mandatory for the claimed API version; GL 4.6 and GLES 3.2 limits against the spec minimums ([docs/COMPLIANCE.md](docs/COMPLIANCE.md)) |
 | subsystems | every device-tree node with a compatible: enabled or not, the Linux device, driver bound or deferral reason, firmware version (DT or kernel log), class devices and /dev nodes it produced, the last kernel error about it. PCI functions (Wi-Fi, Bluetooth, SD) too |
-| services | speaker protection (speakerguardd's live model: coil and magnet temperatures, governor, armed), fprintd and the Touch ID state files, PipeWire and WirePlumber per desktop user, iio-sensor-proxy, power profiles, Bluetooth, NetworkManager and any `aurora-*` unit |
+| services | speaker protection (which daemon runs and what it reports: speakerguardd v2's graph and amps and whether its provisioning or self-check failed, or speakerguardd 0.1's coil and magnet temperatures and whether it is armed; when none runs, that the kernel's own limit holds the speakers), fprintd and the Touch ID state files, PipeWire and WirePlumber per desktop user, iio-sensor-proxy, power profiles, Bluetooth, NetworkManager and any `aurora-*` unit |
 | everything else | power supplies and Type-C/PD, backlight and LEDs (keyboard backlight), DRM connectors, input and HID devices, trackpad click strength, rfkill, network, V4L2, regulators, remote processors, platform drivers, module parameters, ALSA controls, allowlisted debugfs |
 
 ## Agents: check, snapshot, diff
@@ -245,7 +245,7 @@ It reads only. It prints a PASS/FAIL table and writes `~/aurora-dj-check-<time>.
 - C, Touch ID: password first after a restart (`require_password_after_boot`), aurora-touchid-boot, the rearm socket, the SEP units and fprintd.
 - D, Wi-Fi, AWDL and Wake-on-LAN packages and state, for information.
 - E, `aurora-speaker-upgrade --check` when the tool is installed (collects and self-checks, never switches).
-- Last, an optional listening step: a 16 s test tone through the normal output, played only after you answer `y`. `--no-listen` skips it.
+- Last, an optional listening step: a 16 s test tone through the normal output, played only after you answer `y`. It is offered only while one daemon protects the speakers. `speakersafetyd` or speakerguardd 0.1 alone counts too, although the table warns that it is not v2. `--no-listen` skips it.
 
 Exit code 0 when everything passed, 1 otherwise.
 
@@ -292,7 +292,7 @@ Anything writable the kernel exposes can be changed through one write path. It r
     aurora-diag fan list | set N RPM | auto
     aurora-diag haptic show | set PRESS RELEASE
     aurora-diag kbd [N]
-    aurora-diag display status | notch on|off | brightness N|N% | reprobe CONNECTOR
+    aurora-diag display status | notch | brightness N|N% | reprobe CONNECTOR
     aurora-diag journal | restore [--from-log]
 
 These stay read only whatever you ask:
@@ -305,7 +305,7 @@ These stay read only whatever you ask:
 
 A machine whose device tree is not an Apple silicon one is read only unless you pass `--allow-unknown`.
 
-**Fans.** `fan set` needs a kernel whose macsmc-hwmon probed with fan control enabled (`fanN_target` writable). Every manual speed runs under a guard that hands the fans back to the SMC when its lease runs out (10 minutes by default), when a die temperature passes `--max-temp` (90 C by default, never above 100 C), when die temperatures cannot be read for 5 seconds, or when the guard stops for any reason. It runs as a transient systemd unit whose `ExecStopPost` hands the fans back even after a crash. Fanless machines are refused.
+**Fans.** `fan set` works on fans whose device tree node has `apple,fan-manual-control`; current kernels make `fanN_target` writable only there. Every manual speed runs under a guard that hands the fans back to the SMC when its lease runs out (10 minutes by default), when a die temperature passes `--max-temp` (90 C by default, never above 100 C), when die temperatures cannot be read for 5 seconds, or when the guard stops for any reason. It runs as a transient systemd unit whose `ExecStopPost` hands the fans back even after a crash. Fanless machines are refused. The kernel has a lease of its own: it hands a fan back 120 seconds after the last write (`macsmc_hwmon.fan_lease_s`). `fan set` writes the speed once, so a longer `--lease` or `--hold` does not keep it past that; set the speed again before then.
 
 **Trackpad click.** `haptic set PRESS RELEASE` changes the strength byte of the actuator's feature reports 0x22 and 0x23 live, on any HID device named as an actuator (MTP and SPI trackpads).
 
@@ -322,7 +322,7 @@ and `VK_EXT_hdr_metadata` for each device with a profile. A null result means
 the probe lacked evidence. These are headless extension queries. Confirming
 HDR presentation still requires a surface on the selected output.
 
-**Notch.** appledrm decides the notch when the DCP probes, so `display notch` takes effect from the next boot and the tool says so.
+**Notch.** `display notch` shows whether compositors get the rows beside the notch. `aurora-diag set /sys/class/drm/cardN-eDP-1/notch shown` (or `hidden`) changes it at once; `display notch on` and `off` only name that command. A boot starts with the boot loader's choice.
 
 ## Logs
 

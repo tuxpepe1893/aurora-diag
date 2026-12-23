@@ -96,7 +96,9 @@ class StatusAndAudio(Base):
         build(self.root)
         w(self.root, "/run/speakerguardd-graph/state", "result=pass\nuser=someone\n")
         rs = [{"id": "speaker.speakerguardd-v2.service", "attr": "service", "value": "active", "unit": None},
+              {"id": "speaker.speakersafetyd.service", "attr": "service", "value": "inactive", "unit": None},
               {"id": "speaker.speakerguardd.service", "attr": "service", "value": "inactive", "unit": None},
+              {"id": "speaker.speakerguardd-k114.service", "attr": "service", "value": "inactive", "unit": None},
               {"id": "speaker.speakerguardd-v2.graph.result", "attr": "result", "value": "pass", "unit": None},
               {"id": "speaker.speakerguardd-v2.session.1000.amps", "attr": "amps", "value": "1", "unit": None}]
         with mock.patch.object(sections, "_desktop_user", lambda: None):

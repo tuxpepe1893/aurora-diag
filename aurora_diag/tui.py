@@ -97,7 +97,7 @@ def overview_rows(rs, m):
             row("backlight " + r["dev"], r["value"])
         if r["cat"] == "speaker" and r["attr"] in ("service", "armed"):
             row(r["id"], r["value"])
-        if r["cat"] == "speaker" and r["attr"] in ("t_coil_C", "ff_coil_C"):
+        if r["cat"] == "speaker" and r["attr"] == "t_coil_C":
             row(r["id"].replace("speaker.speakerguardd.", "coil "), r["value"], "C")
     st = haptics.status(m)
     if st.get("supported") and "press" in st:

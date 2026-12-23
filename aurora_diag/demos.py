@@ -649,25 +649,11 @@ def classify_parse(text):
 
 
 def speaker_probe():
-    from . import audio
-    rs = audio.speaker_protection()
-    by = {r["id"]: r["value"] for r in rs}
-    v2 = by.get("speaker.speakerguardd-v2.service")
-    if v2 == "active":
-        graph = by.get("speaker.speakerguardd-v2.graph.result")
-        if graph is not None:
-            return "ok", "speakerguardd v2 active, graph %s (read only, nothing plays)" % graph
-        if by.get("speaker.speakerguardd-v2.graph") == "unreadable (needs root)":
-            return "warn", "speakerguardd v2 active but its state is unreadable (run as root)"
-        return "ok", "speakerguardd v2 active (read only, nothing plays)"
-    if v2 == "failed":
-        return "absent", "speakerguardd v2 failed on this machine"
-    svc = by.get("speaker.speakerguardd.service")
-    if any(r["attr"] == "t_coil_C" for r in rs):
-        return "ok", "speakerguardd %s, live model readable (read only, nothing plays)" % svc
-    if svc == "active":
-        return "warn", "speakerguardd active but its state is unreadable (run as root)"
-    return "absent", "speakerguardd is %s on this machine" % (svc or "not installed")
+    from . import services
+    sg = services.speakerguardd()
+    level, text = services.speaker_verdict(sg)
+    return {"off": "absent"}.get(level, level), "%s%s (read only, nothing plays)" % (
+        text, "; live model readable" if sg["model_live"] else "")
 
 
 def privacy_probe():
@@ -703,7 +689,8 @@ def build():
              "vs applied K. t turns the setting on or off (your choice, default off).",
              whitepoint_probe),
         Demo("speakers", "Speaker protection", "live", "speakerguardd (read only)",
-             "each speaker's modelled coil and magnet temperature, power and measured voltage, live. Nothing plays.",
+             "what protects the speakers and, while speakerguardd 0.1 runs, each speaker's modelled coil and magnet "
+             "temperature, power and measured voltage. Nothing plays.",
              speaker_probe),
         Demo("ave", "Hardware encode (AVE)", "bench", "AVE",
              "300 frames of 1080p H.264 through the hardware encoder (avebench), the fps it reached, and the macOS "
