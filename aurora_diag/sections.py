@@ -593,7 +593,7 @@ def power(readings=None):
         if r["id"].startswith("psy."):
             supplies.setdefault(r["dev"], {})[r["attr"]] = r
     items, tables = [], []
-    bat = next((s for s, f in supplies.items() if (f.get("type") or {}).get("value") == "Battery"), None)
+    bat = next((r["dev"] for r in rs if r["cat"] == "battery"), None)
     if bat:
         f = supplies[bat]
         v = lambda k: (f.get(k) or {}).get("value")
@@ -607,7 +607,7 @@ def power(readings=None):
         tables.append(table("%s (%s)" % (s, (f.get("type") or {}).get("value", "?")), ("attribute", "value", ""), rows))
     ac = [s for s, f in supplies.items() if (f.get("type") or {}).get("value") in ("Mains", "USB") and (f.get("online") or {}).get("value") == 1]
     items.append(item("external power", "ok" if supplies else "absent",
-                      ("online: " + ", ".join(ac)) if ac else ("on battery" if supplies else "no power supplies")))
+                      ("online: " + ", ".join(ac)) if ac else ("on battery" if bat else "none online" if supplies else "no power supplies")))
     pw = [r for r in rs if r["cat"] == "power" and r["attr"].startswith("power") and r["attr"].endswith("_input") and isinstance(r["value"], (int, float))]
     pw.sort(key=lambda r: -abs(r["value"]))
     tables.insert(0, table("Power meters (hwmon), largest first", ("meter", "W", "id"),

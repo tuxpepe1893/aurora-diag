@@ -61,9 +61,10 @@ def _cta(ext, out):
                 out.setdefault("vendor_blocks", []).append("HDMI 1.4")
             elif oui == 0xc45dd8:
                 out.setdefault("vendor_blocks", []).append("HDMI Forum")
-                if len(p) >= 11:
-                    vmin, vmax = p[9] & 0x3f, ((p[9] & 0xc0) << 2) | p[10]
-                    if vmin or vmax:
+                if len(p) >= 9:
+                    vmin = p[8] & 0x3f
+                    vmax = (((p[8] & 0xc0) << 2) | p[9]) if len(p) >= 10 else 0
+                    if vmin:
                         out["hdmi_vrr_Hz"] = [vmin, vmax]
                 if len(p) >= 8:
                     out["hdmi_allm"] = bool(p[7] & 0x02)

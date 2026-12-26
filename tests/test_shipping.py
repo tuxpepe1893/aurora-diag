@@ -330,6 +330,61 @@ class PlatformTests(GateTestBase):
             self.assertFalse(session_gate._evidence(72))
 
 
+class MesaSessionTests(GateTestBase):
+    def setUp(self):
+        super().setUp()
+        _w(self.root, "/usr/lib/libgallium-27.0.0-devel.so", "")
+        _w(self.root, "/proc/self/mountinfo", "44 1 0:36 /root / rw - btrfs /dev/test rw")
+        read = sysfs.read
+
+        def fixture(path, **kwargs):
+            if path.startswith("/proc/self/fdinfo/"):
+                return "mnt_id:\t44\nino:\t42"
+            return read(path, **kwargs)
+
+        patch = mock.patch.object(sysfs, "read", fixture)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.host = "1000-2000 r-xp 00000000 00:24 42 /private alias/libgallium-27.0.0-devel.so"
+        self.other = "3000-4000 r-xp 00000000 01:ff 42 /private bundle/libgallium-26.2.5.so (deleted)"
+
+    def test_file_identity_not_path(self):
+        for maps, expected in ((self.host, "host"), (self.other, "different"),
+                               (self.host + "\n" + self.other, "different"),
+                               (self.host.replace("42 /private alias", "43 /usr/lib"), "different")):
+            with self.subTest(expected=expected):
+                self.assertEqual(session_gate._mesa_mappings(maps), {"gallium": expected})
+        egl = "3000-4000 r-xp 00000000 01:ff 42 /usr/lib/libEGL_mesa.so.0.0.0"
+        _w(self.root, "/usr/lib/libEGL_mesa.so.0.backup", "")
+        self.assertEqual(session_gate._mesa_mappings(egl), {"egl": "unknown"})
+        self.assertEqual(session_gate._mesa_mappings(egl + ".backup"), {})
+
+    def test_mesa_gate(self):
+        for maps, code in ((self.host, 0), (self.other, 1), ("no Mesa", 1)):
+            with self.subTest(code=code), mock.patch("os.geteuid", return_value=1000), \
+                    mock.patch.object(session_gate, "timed", return_value=({"mesa": session_gate._mesa_mappings(maps)}, None)):
+                doc = session_gate.gate_session(Machine(), "mesa", 72, redactor=self._redactor())
+                self.assertEqual(doc["exit"], code, doc["checks"])
+                self.assertNotIn("private", json.dumps(doc))
+
+    def test_truncated_maps_cannot_pass(self):
+        _w(self.root, "/proc/72/maps", self.host + "\n")
+        with open(sysfs.root("/proc/72/maps"), "ab") as stream:
+            stream.truncate(8 * 1024 * 1024 + 1)
+        with mock.patch("os.geteuid", return_value=os.getuid()), \
+                mock.patch.object(session_gate, "_process", return_value=(5, 4)):
+            self.assertFalse(session_gate._evidence(72, True))
+
+    def test_mesa_process_identity(self):
+        _w(self.root, "/proc/72/maps", self.host)
+        with mock.patch("os.geteuid", return_value=os.getuid()), \
+                mock.patch.object(session_gate, "_process", side_effect=[(5, 4), (5, 4), (5, 4), (6, 4)]):
+            self.assertEqual(session_gate._evidence(72, True), {"mesa": {"gallium": "host"}})
+            self.assertFalse(session_gate._evidence(72, True))
+        with mock.patch("os.geteuid", return_value=os.getuid() + 1):
+            self.assertFalse(session_gate._evidence(72, True))
+
+
 class WorkloadTests(unittest.TestCase):
     def test_vaapi_requires_five_downloads(self):
         for count in (0, 4, 5):

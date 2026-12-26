@@ -19,6 +19,10 @@ from . import __version__, ane, audio, clocks, compliance, fans, gpu, haptics, s
 from .probe import timed
 
 
+# Packets logged by the firewall (nf_log_syslog.c: "<prefix>IN=wlan0 OUT= MAC=...").
+PACKET_LOG = re.compile(r"IN=\S* OUT=\S* ")
+
+
 def _dmesg():
     if not shutil.which("dmesg"):
         return None
@@ -29,8 +33,11 @@ def _dmesg():
         return None
     if r.returncode != 0:
         return {"error": (r.stderr.strip() or "dmesg failed")[:200]}
-    lines = r.stdout.splitlines()
-    return {"count": len(lines), "last": lines[-40:]}
+    logged = r.stdout.splitlines()
+    # A firewall logs packets as warnings, often enough to push every
+    # driver message out of the last 40 lines.
+    lines = [line for line in logged if not PACKET_LOG.search(line)]
+    return {"count": len(lines), "last": lines[-40:], "firewall_lines": len(logged) - len(lines)}
 
 
 def kernel():
@@ -221,6 +228,8 @@ def text(rep):
         _w(L, "dmesg", dm["error"])
     else:
         _w(L, "count", dm["count"])
+        if dm.get("firewall_lines"):
+            _w(L, "firewall packets left out", dm["firewall_lines"])
         for line in dm["last"]:
             L.append("    " + line[:200])
     L.append("")

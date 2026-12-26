@@ -1088,7 +1088,8 @@ def parser():
     x = gs.add_parser("flatpak", help="check the renderer in an installed Flatpak sandbox")
     x.add_argument("ref", help="app ID or org.freedesktop.Platform//branch")
     x = gs.add_parser("session", help="check the desktop user's running app without collecting its command line")
-    x.add_argument("kind", choices=("browser", "steam", "proton"))
+    x.add_argument("kind", choices=("browser", "steam", "proton", "mesa"),
+                   help="use mesa to compare the app's mapped graphics libraries with the host")
     x.add_argument("--pid", type=int, required=True, help="application PID owned by the desktop user")
     from .platform_gate import output_spec
     shipping = gs.add_parser("shipping", help="run platform, GPU, video, power and display gates")

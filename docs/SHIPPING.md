@@ -45,7 +45,9 @@ bin/aurora-diag gate session steam --pid "$steam_pid" --json --log /dev/null > s
 bin/aurora-diag gate session proton --pid "$game_pid" --json --log /dev/null > game.json
 ```
 
-The session check observes a process for one second. It reports CPU ticks, selected library mappings and SME/SVE feature flags. A game using another backend may require separate evidence. Pair the result with actual presented frames, correct image and input, stable frame times, no GPU faults and a clean exit. Retest SME-without-SVE machines using the shipped runtime. Record any illegal instruction, translation fallback or manual workaround as a compatibility finding.
+To investigate an app that renders incorrectly even though the host GL probe succeeds, run `bin/aurora-diag gate session mesa --pid "$render_pid"` as the desktop user. Choose the rendering process, not an AppImage launcher. This one-shot check compares mapped Gallium, Mesa EGL, Mesa GLX and GBM files with installed copies by device and inode. It reports only library categories and comparison results, not paths. A different file can be intentional in a sandbox or after a system update. Restart the app and compare with a system-library build before attributing a fault to Mesa. Missing mappings or host copies are inconclusive. A match does not verify rendered frames.
+
+The browser, Steam and Proton session checks observe a process for one second. They report CPU ticks, selected library mappings and SME/SVE feature flags. A game using another backend may require separate evidence. Pair the result with actual presented frames, correct image and input, stable frame times, no GPU faults and a clean exit. Retest SME-without-SVE machines using the shipped runtime. Record any illegal instruction, translation fallback or manual workaround as a compatibility finding.
 
 Measure power separately, first on a settled idle desktop, then with a reproducible browser workload running. Add `--max-watts` for a measured board-specific budget. The label describes the workload set up by the caller. The short power sample in `shipping` follows GPU and video work and has no idle attribution.
 

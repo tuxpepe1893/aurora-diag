@@ -128,7 +128,7 @@ Exit code: 2 with regressions, 1 with other changes, 0 when nothing changed.
 
 ## report (`aurora-diag report --json`)
 
-A superset for humans and bug trackers: machine, kernel, firmware, GPU devices and readings, per-process GPU memory, Mesa ICDs and packages, the full Vulkan and GL results, compliance, clocks, the headline sensors, fans, haptics, bound platform drivers and the last kernel errors and warnings. `report -o DIR` also writes `aurora-diag-report-<board>-<time>.json` and `.txt` with mode 0600.
+A superset for humans and bug trackers: machine, kernel, firmware, GPU devices and readings, per-process GPU memory, Mesa ICDs and packages, the full Vulkan and GL results, compliance, clocks, the headline sensors, fans, haptics, bound platform drivers and the last kernel errors and warnings (packets logged by a firewall are left out and counted in `dmesg.firewall_lines`). `report -o DIR` also writes `aurora-diag-report-<board>-<time>.json` and `.txt` with mode 0600.
 
 Personal data is taken out before the report is printed or written (`privacy.py`): the host name (`host` is `"<host>"`), login and real names, home paths, MAC and IP addresses, the serial number, Wi-Fi network names (the current one and the ones NetworkManager remembers) and UUIDs such as `root=UUID=`. They become `<host>`, `<user>`, `<mac>`, `<ip>`, `<ip6>`, `<serial>`, `<ssid>` and `<uuid>`, and the document carries `"redacted": true`. `report --no-redact` keeps everything, for local use only.
 

@@ -268,6 +268,8 @@ def power_supply():
     out = []
     for s in sysfs.listdir(base):
         d = base + "/" + s
+        # scope Device: the battery of a keyboard, trackpad or mouse, not of this machine.
+        cat = "battery" if sysfs.read(d + "/type") == "Battery" and sysfs.read(d + "/scope") != "Device" else "power"
         for f in _files(d):
             if f in PSY_PRIVATE:
                 continue
@@ -281,7 +283,6 @@ def power_supply():
                     if rx.match(f):
                         value, unit = round(n / div, 4), u
                         break
-            cat = "battery" if (sysfs.read(d + "/type") == "Battery") else "power"
             out.append(_reading(cat, "psy.%s.%s" % (s, f), s, f, path, raw, value, unit))
     return out
 
